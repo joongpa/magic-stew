@@ -1,4 +1,4 @@
-import{a as A,l as G}from"./inference.worker-DOLaQPiC.js";const x=`
+import{a as A,l as G}from"./inference.worker-D79ojgvH.js";const x=`
 struct Params {
   source: vec2<u32>, view: vec2<u32>, inputSize: vec2<u32>,
   resized: vec2<u32>, pad: vec2<u32>, fast2: u32, unused: u32,
