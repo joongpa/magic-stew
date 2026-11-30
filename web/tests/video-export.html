@@ -1,0 +1,8 @@
+<!doctype html><html lang="en"><meta charset="utf-8"/><meta name="viewport" content="width=device-width,initial-scale=1"/>
+<title>Video export browser check</title>
+<style>body{background:#0b1219;color:#f2f6f8;font:16px system-ui;margin:24px}button{padding:10px 16px;margin:6px}#app{max-width:1100px}pre{white-space:pre-wrap}video{max-width:350px;max-height:440px}</style>
+<h1>Video export browser check</h1>
+<p>Creates a local synthetic video with audio and a solved reconstruction. Checks both export formats, decoding, cancellation, and 60 fps timestamps without using the detector.</p>
+<button id="prepare">Prepare export preview</button><button id="check" disabled>Check both formats</button>
+<pre id="status">Not started</pre><div id="app"></div><div id="results"></div>
+<script type="module" src="./video-export.ts"></script></html>

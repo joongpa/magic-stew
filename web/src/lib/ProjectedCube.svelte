@@ -9,12 +9,14 @@
   import type { ProjectedCubeFrame } from "./projected-cube";
   import { CubeRenderer } from "./cube-renderer";
   import { playbackTiming } from "./playback-timing";
-  let { pose, sourceTimestamp = 0, timestamp = "", solved = false, steps = [], timeline = [], sourceFrame = 0, sourceFps = 30, playbackSpeed = 1 }: {
+  let { pose, sourceTimestamp = 0, timestamp = "", solved = false, steps = [], timeline = [], sourceFrame = 0, sourceFps = 30, playbackSpeed = 1, onviewchange }: {
     pose?:CubePose;sourceTimestamp?:number;timestamp?:string;solved?:boolean;
-    steps?:readonly MoveStep[];timeline?:readonly ProjectedCubeFrame[];sourceFrame?:number;sourceFps?:number;playbackSpeed?:number
+    steps?:readonly MoveStep[];timeline?:readonly ProjectedCubeFrame[];sourceFrame?:number;sourceFps?:number;playbackSpeed?:number;
+    onviewchange?:(view:Quaternion)=>void
   } = $props();
   let rendered=$state.raw<CubePose>();
   let orientation=$state.raw<Quaternion>(CAMERA_ORIENTATION);
+  $effect(()=>{const view=orientation;untrack(()=>onviewchange?.([...view]));});
   const viewPose=$derived(rendered?reorientedCubePose(rendered,orientation):rendered);
   const reorientedMoves=$derived(timeline.length
     ? reorientedMoveTimeline(timeline,steps,orientation,{fps:sourceFps})

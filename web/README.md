@@ -25,6 +25,38 @@ and range adjustments. Upload a new file or clear the source to reset it.
 Camera access requires browser permission and HTTPS or localhost. Hold space
 for 0.3 seconds and release to start a solve; any newly pressed key stops it.
 
+## Export a solve video
+
+After a full reconstruction of an uploaded video, choose **Export video**.
+Preview either vertical (1080 × 1920) or horizontal (1920 × 1080) output. Both
+layouts give the footage a separate area from the reconstructed cube,
+highlighted moves, and the Gaussian TPS chart. Automatic framing uses a
+fixed crop covering the cube's detected motion across the selected range; it
+applies that same crop before, during, and after the solve and scales it to
+fill the footage panel. It keeps the full source frame when the crop would
+cut off the cube. **Show the whole frame** is also available.
+
+The preview has its own play/pause button and timeline below the picture, so
+it can be played and scrubbed independently of the main display. Preview audio
+plays with the footage.
+
+Exports play the entire original video once at full speed and always include
+the original audio when present. The preview timeline covers the full video
+too. Selecting a solve range only limits reconstruction; it does not trim the
+export or shift the solve's source timestamps. The cube renders at 60 fps using the same
+legal-layer easing and current orientation as the projected cube viewer;
+rotate that viewer to choose the exported view. Source footage stays at up to
+30 fps. Raw detections are not shown. The cube, move list, and TPS panels remain
+visible throughout the clip, including the lead-in and post-solve footage.
+
+Export runs locally and can be canceled. The download uses MP4 when the browser
+can encode H.264 and the required audio, with WebM as a fallback. Original
+duration and source timestamps are retained. This export currently uses
+uploaded videos; it does not export archived camera timer sessions.
+
+The browser check at `/tests/video-export.html` generates a synthetic clip and
+verifies portrait/landscape encoding, audio, 60 fps timestamps, and cancellation.
+
 ## Required model files
 
 Model weights are not committed. Place the ONNX files described by

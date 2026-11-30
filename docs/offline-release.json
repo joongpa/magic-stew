@@ -1,5 +1,5 @@
 {
-  "version": "56a6fa5a1f0e16ec7f59",
+  "version": "d0ad685e0639ff1af631",
   "assets": [
     {
       "path": "assets/big-puzzle-orientation-KJL4OFV2-ZweInijD.js",
@@ -50,9 +50,9 @@
       "precache": true
     },
     {
-      "path": "assets/index-BAbXWyfK.css",
-      "revision": "69b8e8d1bcc2bd6cfa2dc9eb8a8bb5c960ab47a99dbbe97eb030133cdabcf50a",
-      "integrity": "sha256-abjo0bzCvWz6Lcnriou1yWCrR6mdu+l+sDATPNq89Qo=",
+      "path": "assets/index-DND-VV8t.css",
+      "revision": "72add6dcecb4b461cb7ab7b414282d621c66303b73996fdb7d6a7c37b9e9ec3e",
+      "integrity": "sha256-cq3W3Oy0tGHLere0FCgtYhxmMDtzmW/bfWp8N7np7D4=",
       "precache": true
     },
     {
@@ -62,9 +62,9 @@
       "precache": true
     },
     {
-      "path": "assets/index-vNKoOfz6.js",
-      "revision": "b0d04b2623c822e6da098d9d95dd3be6b3d18320b9ff38682ee2109f9101d577",
-      "integrity": "sha256-sNBLJiPIIubaCY2dld075rPRgyC5/zhoLuIQn5EB1Xc=",
+      "path": "assets/index-ec5SMELg.js",
+      "revision": "1e2a50c93b3eebe54d13fdf8c5828a501a0ed9a01890ac1cb1cbfc5248e30795",
+      "integrity": "sha256-HipQyTs+6+VNE/34xYKKUBoO2aAYkKwcscv8UkjjB5U=",
       "precache": true
     },
     {
@@ -200,9 +200,9 @@
       "precache": true
     },
     {
-      "path": "assets/src-CLOYTyLo.js",
-      "revision": "0bc3d4bf1f7b761f7fde556e7d25a9dd3e048101a46f5ad4e759474cc79c3d18",
-      "integrity": "sha256-C8PUvx97dh9/3lVufSWp3T4EgQGkb1rU51lHTMecPRg=",
+      "path": "assets/src-DBa1qLgK.js",
+      "revision": "5f1b6950b1493910f9444a0a70de02bce2d95ca0129a90ed67c1943d29bea234",
+      "integrity": "sha256-XxtpULFJORD5REoKcN4CvOLZXKASmpDtZ8GUPSm+ojQ=",
       "precache": true
     },
     {
@@ -224,9 +224,15 @@
       "precache": true
     },
     {
+      "path": "assets/video-export-Gu9x73zI.js",
+      "revision": "14c960e39c5c62fc38478f41036f4ee72ba472dcfaa4cea04028abfa1fba5eb6",
+      "integrity": "sha256-FMlg45xcYvw4R49BA29O5yukctz6pM6gQCir+h+6XrY=",
+      "precache": true
+    },
+    {
       "path": "index.html",
-      "revision": "910ac4f4b3dd3bdba8684c7a2162b7d75882248bcdb29fe9b0eb2bc198760117",
-      "integrity": "sha256-kQrE9LPdO9uoaEx6IWK311iCJIvNsp/psOsrwZh2ARc=",
+      "revision": "246af912d800cd9416f2e7097bf08350bd57b4d7bdfbbd58a5a64a30913e084c",
+      "integrity": "sha256-JGr5EtgAzZQW8ucJe/CDUL1XtNe9+71YpaZKMJE+CEw=",
       "precache": true
     },
     {
