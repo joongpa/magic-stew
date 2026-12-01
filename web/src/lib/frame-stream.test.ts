@@ -2,6 +2,27 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { FrameQueue, FrameSelector, FramePrefetcher } from "./frame-stream";
 
+test('VFR video sampling rejects collisions in the pose clock as well as sampling buckets', () => {
+  for (const [fps, timestamps] of [
+    [29.97, [0, .034, .099, .101, .134]],
+    [60, [0, .065, .067, .100, .134]],
+  ] as const) {
+    const oldSelector = new FrameSelector(0);
+    const oldFrames = timestamps.filter(t => oldSelector.accept(t)).map(t => Math.round(t * fps));
+    assert.ok(oldFrames.some((frame, i) => i && frame <= oldFrames[i - 1]), 'reproduces the old collision');
+    const selector = new FrameSelector(0, 30, -Infinity, fps);
+    const frames = timestamps.filter(t => selector.accept(t)).map(t => Math.round(t * fps));
+    assert.ok(frames.every((frame, i) => !i || frame > frames[i - 1]));
+    assert.equal(frames.at(-1), Math.round(timestamps.at(-1)! * fps));
+  }
+});
+
+test('low-rate files reject duplicate and regressed pose indices and seek starts a fresh clock', () => {
+  const selector = new FrameSelector(30, 30, -Infinity, 30);
+  assert.deepEqual([1, 1, .99, 1.001, 1.034].map(t => selector.accept(t)), [true, false, false, false, true]);
+  assert.equal(new FrameSelector(30, 30, .5, 30).accept(.5), true);
+});
+
 test("a trim boundary excludes earlier frames before establishing the 30fps sampling phase", () => {
   const selector = new FrameSelector(60, 30, 5.8);
   assert.deepEqual([5.784049,5.800716,5.817383,5.834049].map(t=>selector.accept(t)),[false,true,false,true]);

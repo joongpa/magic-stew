@@ -7,6 +7,7 @@ import type { FittedPose } from "./pose-types";
 import {createSearchConfig} from '../../../pose-fitter/runtime/reconstruction-policy.mjs';
 import {TimerReconstruction} from './timer-reconstruction';
 import {fakeTimers} from './test-clock';
+import {FrameSelector} from './frame-stream';
 const config:MoveSearchConfig={scramble:"R U",fps:60,max_tps:54,turning_start_frame:null,branch_widths:[3],
  branch_stage_expansions:10000,state_limit:1000,mismatch_window_weight:1,unrestricted_sticker_count:3};
 const frame={detections:[{classId:3,x:2,y:3,score:0.94,presence:0.99},{classId:0,x:3,y:4,score:0.8,presence:0.99}]} as FrameResult;
@@ -26,6 +27,16 @@ function setup(t:any){
  return {search,worker:WorkerStub.instances[0],errors};
 }
 const tick=()=>new Promise<void>(resolve=>setImmediate(resolve));
+test('VFR admission closes search without waiting for nominal buckets removed by pose-clock filtering',async t=>{
+ const {search,worker,errors}=setup(t),selector=new FrameSelector(0,30,-Infinity,60);
+ for(const timestamp of [0,.065,.067,.100,.134])
+  if(selector.accept(timestamp))search.submit(timestamp,frame,Promise.resolve(pose));
+ await search.end();
+ const rows=worker.messages.filter(m=>m.type==='frame').map(m=>m.frame);
+ assert.deepEqual(rows.map(r=>r.sequence),[0,1,2,3]);
+ assert.deepEqual(rows.map(r=>r.frame),[0,4,6,8]);
+ assert.equal(worker.messages.at(-1).type,'end');assert.deepEqual(errors,[]);search.dispose();
+});
 test('timer deadline terminates the worker directly without waiting for a stuck WASM call to reply',t=>{
  setup(t);const clock=fakeTimers(t),updates:any[]=[];
  const pipeline=new TimerReconstruction((config,onResult,onError)=>new MoveSearch('http://localhost/',config,onResult,onError),(_id,value)=>updates.push(value));
@@ -49,12 +60,13 @@ test("completed future poses are prepared immediately with their original sequen
  assert.deepEqual(worker.messages.filter(m=>m.type==="frame").map(m=>m.frame.sequence),[1,0]);
  assert.equal(worker.messages.at(-1).type,"end");search.dispose();
 });
-test("scrubbing cannot duplicate cached input or close a gap as if it were complete",async t=>{
+test("video search counts admitted frames across timestamp gaps and ignores repeated or regressed input",async t=>{
  const {search,worker}=setup(t);
  search.submit(0,frame,Promise.resolve(pose));search.submit(2/30,frame,Promise.resolve(pose));await search.end();
- assert.equal(worker.messages.some(m=>m.type==="end"),false);
+ assert.equal(worker.messages.some(m=>m.type==="end"),true);
  search.submit(0,frame,Promise.resolve(pose));search.submit(1/30,frame,Promise.resolve(pose));await tick();
- assert.deepEqual(worker.messages.filter(m=>m.type==="frame").map(m=>m.frame.sequence),[0,2,1]);
+ assert.deepEqual(worker.messages.filter(m=>m.type==="frame").map(m=>m.frame.sequence),[0,1]);
+ assert.deepEqual(worker.messages.filter(m=>m.type==="frame").map(m=>m.frame.frame),[0,4]);
  assert.equal(worker.messages.filter(m=>m.type==="end").length,1);search.dispose();
 });
 test("source replacement ignores late fits and releases the search worker",async t=>{

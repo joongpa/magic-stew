@@ -11,6 +11,7 @@ const COLORS=["corner","corner-edge","corner-edge-center","white","yellow","oran
 export class MoveSearch {
   readonly actions:SearchAction[]=[];
   private worker:Worker|ParallelMoveSearch;private sequence=0;private seen=new Set<number>();private lastSequence=-1;
+  private lastSourceFrame=-Infinity;
   private pending=new Set<Promise<void>>();private closed=false;private ended=false;private endRequested=false;
   private solutionFound=false;
   private deadline:ReturnType<typeof setTimeout>|undefined;
@@ -37,9 +38,11 @@ export class MoveSearch {
   submit(timestamp:number,frame:FrameResult,fitting:Promise<FittedPose>){
     if(this.closed||this.ended||this.solutionFound)return;
     const identity=videoFrameIdentity(timestamp,this.config),sourceFrame=identity.sourceFrame;
-    const sequence=this.video?identity.sequence:this.sequence++;
-    if(sequence<0)return;
-    if(this.seen.has(sequence))return;
+    if(this.video&&(identity.sequence<0||sourceFrame<=this.lastSourceFrame))return;
+    // Decoder admission is ordered, but VFR timestamps can skip nominal buckets.
+    // Search depths count admitted frames; source indices retain elapsed time.
+    const sequence=this.sequence++;
+    this.lastSourceFrame=sourceFrame;
     this.seen.add(sequence);this.lastSequence=Math.max(this.lastSequence,sequence);
     const task=fitting.then(pose=>{
       if(this.closed||this.ended||this.solutionFound)return;

@@ -102,11 +102,13 @@ test('changed source FPS, thresholds, preprocessing and runtime fail before fitt
  ]){const r=capture();modify(r);assert.throws(()=>validateRun(r.recording,r.run));}
  const r=capture();assert.throws(()=>validateRun(r.recording,r.run,{fingerprints:{...fingerprints,policy:'old-policy'}}),/differs/);
 });
-test('legacy data and missing frames are explicit diagnostic cases',()=>{
+test('legacy data stays diagnostic and video timestamp gaps do not imply missing search ordinals',()=>{
  const {recording,run}=capture();delete (run as any).metadata;
  assert.throws(()=>validateRun(recording,run),/provenance/);
  assert.equal(validateRun(recording,run,{diagnostic:true}).mode,'diagnostic-ablation');
- recording.frames.splice(1,1);assert.throws(()=>validateRun(recording,run,{diagnostic:true}),/Missing\/duplicated/);
+ recording.frames.splice(1,1);assert.equal(validateRun(recording,run,{diagnostic:true}).frames,2);
+ recording.frames[1].timestampSeconds=recording.frames[0].timestampSeconds;
+ assert.throws(()=>validateRun(recording,run,{diagnostic:true}),/Missing\/duplicated/);
 });
 test('a cached restart links exact raw frames without merging other runs',()=>{
  const {recording,run}=capture();recording.frames.push({...recording.frames[0],runId:'other-run'});

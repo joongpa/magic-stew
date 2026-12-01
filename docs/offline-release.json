@@ -1,5 +1,5 @@
 {
-  "version": "d0ad685e0639ff1af631",
+  "version": "c6311f737e34bc0ad977",
   "assets": [
     {
       "path": "assets/big-puzzle-orientation-KJL4OFV2-ZweInijD.js",
@@ -8,9 +8,9 @@
       "precache": true
     },
     {
-      "path": "assets/capture.worker-CrJLCsHN.js",
-      "revision": "5189ed1c1476a653cc1b4ad33be32060a958b491af2539409062371c0b1438ed",
-      "integrity": "sha256-UYntHBR2plPMG0rTO+MgYKlYtJGvJTlAkGI3HAsUOO0=",
+      "path": "assets/capture.worker-DtRsOjRa.js",
+      "revision": "fda54b72cda187a8ce73974175210419b8d607cc4d434cac2709f36cbc1069dd",
+      "integrity": "sha256-/aVLcs2hh6jOc5dBdSEEGbjWB8xNQ0ysJwnzbLwQad0=",
       "precache": true
     },
     {
@@ -50,6 +50,12 @@
       "precache": true
     },
     {
+      "path": "assets/index-7xNrw5hW.js",
+      "revision": "1caee006faadaa417f40010f5c083624571149e4cf13ca917c4e368430a84d3f",
+      "integrity": "sha256-HK7gBvqtqkF/QAEPXAg2JFcRSeTPE8qRfE42hDCoTT8=",
+      "precache": true
+    },
+    {
       "path": "assets/index-DND-VV8t.css",
       "revision": "72add6dcecb4b461cb7ab7b414282d621c66303b73996fdb7d6a7c37b9e9ec3e",
       "integrity": "sha256-cq3W3Oy0tGHLere0FCgtYhxmMDtzmW/bfWp8N7np7D4=",
@@ -59,12 +65,6 @@
       "path": "assets/index-DTA3g5cW.js",
       "revision": "6d91b1691fb6007be4fcaa1fdc9a8b09b9728ac937574346f780c6bea3ae9347",
       "integrity": "sha256-bZGxaR+2AHvk/Kof3JqLCblyisk3V0NG94DGvqOuk0c=",
-      "precache": true
-    },
-    {
-      "path": "assets/index-ec5SMELg.js",
-      "revision": "1e2a50c93b3eebe54d13fdf8c5828a501a0ed9a01890ac1cb1cbfc5248e30795",
-      "integrity": "sha256-HipQyTs+6+VNE/34xYKKUBoO2aAYkKwcscv8UkjjB5U=",
       "precache": true
     },
     {
@@ -224,15 +224,15 @@
       "precache": true
     },
     {
-      "path": "assets/video-export-Gu9x73zI.js",
-      "revision": "14c960e39c5c62fc38478f41036f4ee72ba472dcfaa4cea04028abfa1fba5eb6",
-      "integrity": "sha256-FMlg45xcYvw4R49BA29O5yukctz6pM6gQCir+h+6XrY=",
+      "path": "assets/video-export-B_4u93Rz.js",
+      "revision": "a059faf06f47d66023bd794b392e57cdb8d789a5edff0c52ca3fd44ec5516a5a",
+      "integrity": "sha256-oFn68G9H1mAjvXlLOS5XzbjXiaXt/wxSyj/UTsVRalo=",
       "precache": true
     },
     {
       "path": "index.html",
-      "revision": "246af912d800cd9416f2e7097bf08350bd57b4d7bdfbbd58a5a64a30913e084c",
-      "integrity": "sha256-JGr5EtgAzZQW8ucJe/CDUL1XtNe9+71YpaZKMJE+CEw=",
+      "revision": "0a33f2a3df9d9559a26b662ded3387c60b7e7f126eaaec4241c13b435003d6fa",
+      "integrity": "sha256-CjPyo9+dlVmia2Yt7TOHxgt+fxJuquxCQcE7Q1AD1vo=",
       "precache": true
     },
     {

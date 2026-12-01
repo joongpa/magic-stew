@@ -3,16 +3,24 @@ import type {CameraCaptureMetrics} from './camera-metrics';
 export class FrameSelector {
   private origin: number | undefined;
   private lastBucket = -1;
+  private lastSourceFrame = -Infinity;
   constructor(
     readonly sourceFps: number,
     readonly targetFps = 30,
     readonly minimumTimestamp = -Infinity,
+    readonly identityFps?: number,
   ) {}
 
   accept(timestamp: number): boolean {
     if (!Number.isFinite(timestamp) || timestamp < this.minimumTimestamp - 0.0000001) return false;
-    if (this.sourceFps > 0 && this.sourceFps <= this.targetFps + 0.001)
+    // Sampling buckets and pose indices use different clocks for VFR files.
+    // A new 30fps bucket can still round to the previous source-frame index.
+    const sourceFrame = this.identityFps === undefined ? undefined : Math.round(timestamp * this.identityFps);
+    if (sourceFrame !== undefined && sourceFrame <= this.lastSourceFrame) return false;
+    if (this.sourceFps > 0 && this.sourceFps <= this.targetFps + 0.001) {
+      if (sourceFrame !== undefined) this.lastSourceFrame = sourceFrame;
       return true;
+    }
     this.origin ??= timestamp;
     // Tolerance covers timestamp quantization, e.g. WebCodecs' integer microseconds.
     const bucket = Math.floor(
@@ -20,6 +28,7 @@ export class FrameSelector {
     );
     if (bucket <= this.lastBucket) return false;
     this.lastBucket = bucket;
+    if (sourceFrame !== undefined) this.lastSourceFrame = sourceFrame;
     return true;
   }
 }
@@ -115,7 +124,7 @@ export async function openVideoFile(file: File) {
         : metrics.frameRateIsConstant
           ? metrics.averageFrameRate
           : 0;
-    let selector = new FrameSelector(samplingFps);
+    let selector = new FrameSelector(samplingFps, 30, -Infinity, metrics.averageFrameRate);
     let closed = false;
     const prefetch = new FramePrefetcher(async () => {
       const activeIterator = iterator,
@@ -149,7 +158,7 @@ export async function openVideoFile(file: File) {
         prefetch.reset();
         void iterator.return().catch(() => {});
         iterator = sink.canvases(timestamp);
-        selector = new FrameSelector(samplingFps, 30, timestamp);
+        selector = new FrameSelector(samplingFps, 30, timestamp, metrics.averageFrameRate);
       },
       close() {
         closed = true;

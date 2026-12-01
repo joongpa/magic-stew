@@ -1047,7 +1047,9 @@
       snapshot,
       generation,
       fitPose: needsPose(),
-      resetPose,
+      // A refresh reprocesses the displayed timestamp, possibly behind queued
+      // source frames. Give it its own segment and reset before source resumes.
+      resetPose: resetPose || !counted,
       timestamp,
       counted,
       camera: sourceKind === "camera" && counted,
@@ -1083,7 +1085,7 @@
       [bitmap],
     );
     resetTracking = false;
-    if (needsPose()) resetPose = false;
+    if (needsPose()) resetPose = !counted;
     if (counted) previousFrameStart = lastStarted;
   }
 

@@ -5,6 +5,34 @@ import type { FrameResult } from "./detector";
 import cameraTiming from './fixtures/camera-timer-timestamps.json';
 import cameraCollision from './fixtures/camera-clock-collision.json';
 import {CameraFrameBuffer} from './camera-metrics';
+import {FrameSelector} from './frame-stream';
+
+test('uploaded VFR videos reach EOF through the buffered fitter without repeated pose indices', async () => {
+  const frame = {transform:{sourceWidth:640,sourceHeight:480,cropWidth:200,cropHeight:200},detections:[]} as unknown as FrameResult;
+  for (const fps of [29.97, 60]) {
+    const admitted:number[]=[];
+    const pool={dispose(){},async execute(job:Record<string,any>){
+      if(job.type==='prepare'){admitted.push(job.frame.frame);return {candidates:[]};}
+      if(job.type==='select_startup')return {source:null,anchor:false};
+      if(job.type==='orient')return {bank:[],reference:null};
+      return {bank:[],wireframe:[],pose:null};
+    }};
+    const fitter=new PoseFitter('http://localhost/',pool);
+    const times=fps===60?[0,.065,.067,.100,.134]:[0,.034,.099,.101,.134];
+    const oldSelector=new FrameSelector(0);
+    const oldTimes=times.filter(t=>oldSelector.accept(t));
+    assert.ok(oldTimes.some((t,i)=>i&&Math.round(t*fps)===Math.round(oldTimes[i-1]*fps)));
+    const selector=new FrameSelector(0,30,-Infinity,fps);
+    const selected=times.filter(t=>selector.accept(t));
+    const pending=selected.map((t,i)=>fitter.fit(frame,i===0,t,fps));
+    await fitter.flush();const poses=await Promise.all(pending);
+    assert.deepEqual(poses.map(p=>p.sourceFrame),admitted);
+    assert.ok(admitted.every((f,i)=>!i||f>admitted[i-1]));
+    assert.equal(poses.at(-1)?.sourceFrame,Math.round(times.at(-1)!*fps));
+    assert.deepEqual([...new Set(poses.map(p=>p.fittingConfig?.segment))],[1]);
+    fitter.dispose();
+  }
+});
 
 test("pose fitting receives source coordinates and already-filtered object classes", () => {
   const frame = {
