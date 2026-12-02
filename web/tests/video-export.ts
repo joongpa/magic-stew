@@ -2,17 +2,25 @@ import {mount} from 'svelte';
 import VideoExportCheck from './VideoExportCheck.svelte';
 import '../src/style.css';
 import {buildColorTimeline,stateAtFrame} from '../src/lib/cube-colors';
-import {makeCubePose} from '../src/lib/cube-motion';
+import {axisAngle,makeCubePose,multiply} from '../src/lib/cube-motion';
 import {exportVideo,openVideoExportPreview} from '../src/lib/video-export';
 import type {ExportClip} from '../src/lib/video-export-scene';
 import type {FrameResult} from '../src/lib/detector';
 import type {MoveStep} from '../src/lib/move-search-types';
 import {exportLayout,exportSubject,unionBounds,footageCrop,footagePlacement} from '../src/lib/video-export-layout';
+import type {Rect} from '../src/lib/video-export-layout';
 import * as m from 'mediabunny';
 // Keep the fixture loaded while checking the preview's renderer HMR boundary.
 if(import.meta.hot)import.meta.hot.accept('../src/lib/video-export',()=>{});
 const status=document.querySelector('#status')!,prepare=document.querySelector<HTMLButtonElement>('#prepare')!,check=document.querySelector<HTMLButtonElement>('#check')!;
 const assert=(condition:unknown,message:string)=>{if(!condition)throw Error(message);};
+function assertActiveMove(ctx:CanvasRenderingContext2D|OffscreenCanvasRenderingContext2D,box:Rect,index:number,message:string){
+  const pitch=(box.width-48)/11;
+  // Sample inside the highlight and clear of the move glyph.
+  const x=Math.floor(box.x+24+(index+.8)*pitch),y=Math.floor(box.y+box.height*.64-16);
+  const pixel=ctx.getImageData(x,y,1,1).data;
+  assert([119,234,211].every((value,i)=>Math.abs(pixel[i]-value)<25),message);
+}
 let clip:ExportClip;
 let sourceDuration=0;
 prepare.onclick=async()=>{
@@ -48,7 +56,10 @@ prepare.onclick=async()=>{
       cube:{box:[25+i*3,95,85+i*3,185],score:.9},inputCrop:undefined,
       transform:{sourceWidth:320,sourceHeight:240},
     } as FrameResult}));
-    const timeline=rows.map((_,i)=>({frame:i,pose:makeCubePose({axis:0,params:[.2,-.3,.1],angles:i>=27&&i<30?[0,0,(i-26)*20]:[0,0,0]},stateAtFrame(colors,i,true)!)!}));
+    const camera=multiply(axisAngle([Math.PI-Math.asin(Math.sqrt(2/3)),0,0]),axisAngle([0,0,-Math.PI/4]));
+    const rotated=multiply(camera,axisAngle([0,0,-Math.PI/2]));
+    const timeline=rows.map<ExportClip['timeline'][number]>((_,i)=>({frame:i,pose:{rotation:i<24?camera:rotated,axis:0,
+      angles:i>=27&&i<30?[0,0,(i-26)*20]:[0,0,0],state:stateAtFrame(colors,i,true)!}}));
     // Only the middle second was reconstructed. Its absolute clocks must stay
     // unchanged, while export derives its full duration from the source file.
     clip={file:new File([target.buffer!],`synthetic.${mp4?'mp4':'webm'}`),name:'Synthetic solve',duration:1,fps:30,
@@ -82,6 +93,11 @@ check.onclick=async()=>{
           const pixel=previewCanvas.getContext('2d')!.getImageData(Math.floor(x),Math.floor(y),1,1).data;
           assert([255,216,61].every((v,i)=>Math.abs(pixel[i]-v)<25),`${format} preview lost its fixed crop at ${time}s`);
         }
+        const ctx=previewCanvas.getContext('2d')!;
+        await preview.draw(.9);
+        assertActiveMove(ctx,layout.moves,0,`${format} preview did not highlight the cube rotation`);
+        await preview.draw(1.1);
+        assertActiveMove(ctx,layout.moves,1,`${format} preview did not highlight the turn after the cube rotation`);
       } finally {preview.dispose();}
       const result=await exportVideo(clip,{format,framing:'auto'},p=>status.textContent=`${format}: ${p.message}`);
       const input=new m.Input({source:new m.BlobSource(result.blob),formats:m.ALL_FORMATS});
@@ -100,6 +116,10 @@ check.onclick=async()=>{
         for await(const frame of new m.CanvasSink(track!).canvases()){
           assert(frame.canvas.width===(format==='vertical'?1080:1920),'Wrong width');
           assert(Math.abs(frame.timestamp-count/60)<.00001,'Source-time reconstruction shifted or output frame cadence changed');
+          if(count===54||count===66){
+            pixels.drawImage(frame.canvas,0,0);
+            assertActiveMove(pixels,layout.moves,count===54?0:1,`${format} export did not highlight the expected move at ${frame.timestamp}s`);
+          }
           if(count===0||count===60||count===expectedFrames-1){
             pixels.drawImage(frame.canvas,0,0);
             const f=layout.footage,scale=Math.min(f.width/crop.width,f.height/crop.height);

@@ -46,7 +46,7 @@ export class ExportScene {
     this.span=committedTurnSpan(clip.steps,clip.fps);
     this.curve=tpsCurve(this.events,this.firstTurn,this.lastTurn>this.firstTurn?this.lastTurn:Math.max(clip.duration,this.firstTurn+1));
     this.view=[...clip.view];
-    this.tokens=displayMoveTokens(reorientedMoveTimeline(clip.timeline,clip.steps,this.view,{fps:clip.fps})).filter(t=>!t.rotation);
+    this.tokens=displayMoveTokens(reorientedMoveTimeline(clip.timeline,clip.steps,this.view,{fps:clip.fps}));
     this.subject=unionBounds(clip.rows.flatMap(row=>{const b=exportSubject(row.result);return b?[b]:[];}));
     this.cubeCanvas.width=1024;this.cubeCanvas.height=1024;
     this.renderer=new CubeRenderer(this.cubeCanvas);
