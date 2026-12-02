@@ -31,6 +31,7 @@ import sys
 import tempfile
 import time
 from collections.abc import Callable, Iterable, Iterator
+from contextlib import nullcontext
 from itertools import chain, permutations, product
 from pathlib import Path
 
@@ -39,6 +40,14 @@ from bpy_extras.object_utils import world_to_camera_view
 from mathutils import Matrix, Quaternion, Vector
 
 PROJECT = Path(__file__).resolve().parent
+# Blender does not always add the --python script directory to sys.path.
+if str(PROJECT) not in sys.path:
+    sys.path.insert(0, str(PROJECT))
+from native_motion_blur import NativeMotionBlur
+from label_raycast import LabelRaycaster
+from rendered_visibility import RenderedVisibility
+from sticker_visibility import clear_sticker_support, coverage_at_point
+
 VENV = PROJECT / ".venv"
 if not VENV.is_dir():
     VENV = PROJECT.parent / ".venv"
@@ -258,7 +267,6 @@ STICKER_KEYPOINT_CLASS_ID_BY_MATERIAL = {
     "Blue": 4,
     "Green": 5,
 }
-STICKER_KEYPOINT_MIN_VISIBLE_AREA_RATIO = 0.10
 # Sticker faces within this many degrees of edge-on have too little visual
 # evidence to produce a useful center keypoint. This uses the same convention
 # as point_faces_camera: 0 degrees is exactly edge-on and 90 degrees is
@@ -428,7 +436,10 @@ CUBE_EDGE_CLIP_PROBABILITY = 0.0
 CUBE_EDGE_CLIP_OVERSHOOT_RANGE = (0.005, 0.025)
 DEFAULT_CUBE_ROTATIONAL_BLUR_PROBABILITY = 1.0
 DEFAULT_MAX_CUBE_ROTATIONAL_BLUR_DEGREES = 20.0
-DEFAULT_CUBE_ROTATIONAL_BLUR_SAMPLES = 7
+DEFAULT_CUBE_ROTATIONAL_BLUR_SAMPLES = 3  # Cycles motion steps (2**steps + 1).
+DEFAULT_ROLLING_SHUTTER_PROBABILITY = 0.5
+DEFAULT_ROLLING_EXPOSURE_FRACTION_RANGE = (0.65, 0.90)
+DEFAULT_BLUR_SHUTTER = 0.5
 # The larger range is reserved for hands and cubies participating in a
 # partial layer turn. The global range is intentionally specified in degrees
 # so the whole-image blur stays in the desired 3-8 degree band.
@@ -438,7 +449,7 @@ MAX_LOCAL_ROTATIONAL_BLUR_DEGREES = 30.0
 HAND_LOCAL_ROTATIONAL_BLUR_FRACTION = 0.50
 DEFAULT_DEGRADE_PROBABILITY = 0.85
 DEGRADE_GAUSSIAN_BLUR_PROBABILITY = 0.35
-DEGRADE_MOTION_BLUR_PROBABILITY = 0.70
+DEGRADE_MOTION_BLUR_PROBABILITY = 0.0  # Native Cycles animation supplies motion blur.
 DEGRADE_NOISE_PROBABILITY = 0.45
 DEGRADE_VIDEO_COMPRESSION_PROBABILITY = 0.60
 DEGRADE_RESCALE_PROBABILITY = 0.25
@@ -511,7 +522,9 @@ SOLVED_LOCATION_PROP = "synthetic_solved_location"
 SOLVED_ROTATION_PROP = "synthetic_solved_rotation"
 DEFAULT_OUTPUT_DIR = str(PROJECT / "data" / "synthetic_cube_dataset")
 RFDETR_KEYPOINT_NATIVE_INPUT_SIZE = (576, 576)
-DEFAULT_IMAGE_SIZE = 128
+DEFAULT_IMAGE_SIZE = 192
+DEFAULT_MIN_VISIBLE_STICKER_PIXELS = 25.0
+DEFAULT_MIN_STICKER_PIXEL_COVERAGE = 0.6
 RFDETR_KEYPOINT_DATASET_RESOLUTIONS = ((DEFAULT_IMAGE_SIZE, DEFAULT_IMAGE_SIZE),)
 DEFAULT_HARD_CASE = "none"
 SOLID_BACKGROUND_PATCH_HARD_CASE = "solid_background_patch"
@@ -6135,12 +6148,85 @@ def camera_ray_sampler(
     return perspective_ray
 
 
+def sticker_visibility_query_bounds(
+    meshes: Iterable[bpy.types.Object],
+    width: int,
+    height: int,
+    motion: NativeMotionBlur | None,
+) -> tuple[int, int, int, int]:
+    """Conservative image bounds containing the cube throughout the exposure.
+
+    Global and local rotations share the cube pivot. Their summed maximum
+    angles bound each point's displacement, including between sampled times.
+    Padding the reference camera-space bounds by that distance lets sticker
+    queries skip pixels that cannot hit any cube surface.
+    """
+    camera = get_camera()
+    inverse_camera = camera.matrix_world.inverted()
+    points = [obj.matrix_world @ Vector(corner) for obj in meshes for corner in obj.bound_box]
+    if not points:
+        return 0, 0, width, height
+    padding = 0.0
+    if motion is not None:
+        radius = max((point - motion.pivot).length for point in points)
+        local_scale = max((abs(scale) for _axis, scale in motion.local_axes.values()), default=0.0)
+        angle = math.radians(abs(motion.global_degrees) + abs(motion.local_degrees) * local_scale) / 2
+        padding = 2 * radius * math.sin(min(math.pi, angle) / 2)
+    camera_points = [inverse_camera @ point for point in points]
+    padding_by_axis = [padding * inverse_camera.to_3x3()[axis].length for axis in range(3)]
+    lower = Vector(tuple(min(point[axis] for point in camera_points) - padding_by_axis[axis] for axis in range(3)))
+    upper = Vector(tuple(max(point[axis] for point in camera_points) + padding_by_axis[axis] for axis in range(3)))
+    if upper.z >= -camera.data.clip_start:
+        return 0, 0, width, height
+    projected = [
+        project_world_point_unclipped(camera.matrix_world @ Vector(corner), camera, bpy.context.scene)
+        for corner in product(*zip(lower, upper))
+    ]
+    if any(point is None for point in projected):
+        return 0, 0, width, height
+    return (
+        max(0, math.floor(min(point[0] for point in projected)) - 1),
+        max(0, math.floor(min(point[1] for point in projected)) - 1),
+        min(width, math.ceil(max(point[0] for point in projected)) + 1),
+        min(height, math.ceil(max(point[1] for point in projected)) + 1),
+    )
+
+
+def sticker_polygon_keys(roots: list[bpy.types.Object]) -> dict[str, list[str | None]]:
+    """Map original polygons to the same instances as the visibility mask."""
+    sticker_names = sticker_render_mesh_names(roots)
+    instances = {}
+    for name in sticker_names:
+        obj = bpy.data.objects.get(name)
+        if obj is not None and obj.parent is not None:
+            for material in obj.data.materials:
+                if material is not None and material.name in STICKER_COLOR_MATERIAL_NAMES:
+                    instances[obj.parent.name, material.name] = name
+    result = {}
+    for obj in mesh_objects_in_roots(roots):
+        if obj.name in sticker_names:
+            result[obj.name] = [obj.name] * len(obj.data.polygons)
+        else:
+            materials = [
+                instances.get((obj.name, mat.name), f"{obj.name}:{mat.name}")
+                if mat is not None and mat.name in STICKER_COLOR_MATERIAL_NAMES else None
+                for mat in obj.data.materials
+            ]
+            result[obj.name] = [
+                materials[polygon.material_index] if polygon.material_index < len(materials) else None
+                for polygon in obj.data.polygons
+            ]
+    return result
+
+
 def render_visibility_class_map(
     main_cube_roots: list[bpy.types.Object],
     hand_roots: list[bpy.types.Object],
     width: int,
     height: int,
     sticker_face_keys: dict[tuple[str, int], str] | None = None,
+    motion: NativeMotionBlur | None = None,
+    sticker_only: bool = False,
 ) -> tuple[object, dict[str, object]]:
     """Ray-cast visible ownership and a separate visible-sticker map.
 
@@ -6148,6 +6234,10 @@ def render_visibility_class_map(
     cube.  The sticker maps contain one binary raster per detached sticker
     object; they are separate because sticker pixels are also part of the
     whole-cube mask.
+
+    With sticker_only, skip rays outside the target's conservative swept
+    bounds. Sticker masks remain complete; ownership outside those bounds
+    is not queried.
     """
     try:
         import numpy as np
@@ -6187,6 +6277,7 @@ def render_visibility_class_map(
         name: np.zeros((height, width), dtype=np.uint8)
         for name in sticker_mask_keys
     }
+    swept_masks = {name: np.zeros((height, width), dtype=np.uint8) for name in sticker_mask_keys}
     tracked_names = main_cube_names | hand_names | secondary_cube_names
     tracked_objects = {
         obj.as_pointer(): obj
@@ -6212,72 +6303,94 @@ def render_visibility_class_map(
         camera = get_camera()
         scene = bpy.context.scene
         sample_ray = camera_ray_sampler(camera, scene, width, height)
-        for y in range(height):
-            for x in range(width):
-                origin, direction = sample_ray(x, y)
-                ray_origin = origin
-                hit = False
-                hit_object = None
-                for _ in range(32):
-                    hit, location, _normal, _polygon_index, hit_object, _matrix = scene.ray_cast(
-                        depsgraph,
-                        ray_origin,
-                        direction,
-                    )
-                    if not hit or hit_object is None:
-                        break
-                    if (
-                        getattr(hit_object, "visible_camera", True)
-                        and not getattr(hit_object, "hide_render", False)
-                    ):
-                        break
-                    ray_origin = location + direction * 1e-4
-                if not hit or hit_object is None:
-                    continue
-                object_name = hit_object.name
-                if object_name in main_cube_names:
-                    visibility[y, x] = 1
-                    sticker_key = None
-                    if sticker_face_keys is not None:
-                        sticker_key = sticker_face_keys.get(
-                            (object_name, int(_polygon_index))
-                        )
-                    elif object_name in sticker_masks:
-                        sticker_key = object_name
-                    if sticker_key is None:
-                        # Older cube files keep sticker faces as material slots
-                        # on cubies. When detached sticker objects also exist,
-                        # map the parent face back to that same sticker object
-                        # so disjoint visible regions remain one instance.
-                        polygon_index = int(_polygon_index)
-                        materials = getattr(getattr(hit_object, "data", None), "materials", None)
+        if motion is not None:
+            motion.set_time(0.5)
+        x_start, y_start, x_end, y_end = (
+            sticker_visibility_query_bounds(
+                (obj for obj in tracked_objects.values() if obj.name in main_cube_names), width, height, motion,
+            )
+            if sticker_only else (0, 0, width, height)
+        )
+        phases = (0.0, 0.5, 1.0) if motion is not None else (0.5,)
+        for phase in phases:
+            for y in range(y_start, y_end):
+                if motion is not None:
+                    motion.set_label_time(motion.row_time(y, phase))
+                    depsgraph = bpy.context.evaluated_depsgraph_get()
+                for x in range(x_start, x_end):
+                    origin, direction = sample_ray(x, y)
+                    ray_origin = origin
+                    hit = False
+                    hit_object = None
+                    for _ in range(32):
+                        if motion is not None and motion.label_raycaster is not None:
+                            hit, location, _normal, _polygon_index, hit_object, _matrix = motion.label_raycaster.ray_cast(ray_origin, direction)
+                        else:
+                            hit, location, _normal, _polygon_index, hit_object, _matrix = scene.ray_cast(
+                                depsgraph, ray_origin, direction,
+                            )
+                        if not hit or hit_object is None:
+                            break
                         if (
-                            materials is not None
-                            and 0 <= polygon_index < len(getattr(hit_object.data, "polygons", ()))
+                            getattr(hit_object, "visible_camera", True)
+                            and not getattr(hit_object, "hide_render", False)
                         ):
-                            material_index = hit_object.data.polygons[polygon_index].material_index
-                            if 0 <= material_index < len(materials):
-                                material_name = materials[material_index].name
-                                if material_name in STICKER_COLOR_MATERIAL_NAMES:
-                                    sticker_key = sticker_instance_by_parent_material.get(
-                                        (object_name, material_name),
-                                        f"{object_name}:{material_name}",
-                                    )
-                                    if sticker_key not in sticker_masks:
-                                        sticker_masks[sticker_key] = np.zeros((height, width), dtype=np.uint8)
-                    if sticker_key is not None:
-                        sticker_masks[sticker_key][y, x] = 1
-                elif object_name in hand_names:
-                    visibility[y, x] = 2
-                elif object_name in secondary_cube_names:
-                    visibility[y, x] = 3
+                            break
+                        ray_origin = location + direction * 1e-4
+                    if not hit or hit_object is None:
+                        continue
+                    object_name = hit_object.name
+                    if object_name in main_cube_names:
+                        visibility[y, x] = 1 if phase == 0.5 else visibility[y, x]
+                        sticker_key = None
+                        if sticker_face_keys is not None:
+                            sticker_key = sticker_face_keys.get(
+                                (object_name, int(_polygon_index))
+                            )
+                        elif object_name in sticker_masks:
+                            sticker_key = object_name
+                        if sticker_key is None:
+                            # Older cube files keep sticker faces as material slots
+                            # on cubies. When detached sticker objects also exist,
+                            # map the parent face back to that same sticker object
+                            # so disjoint visible regions remain one instance.
+                            polygon_index = int(_polygon_index)
+                            materials = getattr(getattr(hit_object, "data", None), "materials", None)
+                            if (
+                                materials is not None
+                                and 0 <= polygon_index < len(getattr(hit_object.data, "polygons", ()))
+                            ):
+                                material_index = hit_object.data.polygons[polygon_index].material_index
+                                if 0 <= material_index < len(materials):
+                                    material_name = materials[material_index].name
+                                    if material_name in STICKER_COLOR_MATERIAL_NAMES:
+                                        sticker_key = sticker_instance_by_parent_material.get(
+                                            (object_name, material_name),
+                                            f"{object_name}:{material_name}",
+                                        )
+                                        if sticker_key not in sticker_masks:
+                                            sticker_masks[sticker_key] = np.zeros((height, width), dtype=np.uint8)
+                        if sticker_key is not None:
+                            if sticker_key not in swept_masks:
+                                swept_masks[sticker_key] = np.zeros((height, width), dtype=np.uint8)
+                            swept_masks[sticker_key][y, x] = 1
+                            if phase == 0.5:
+                                sticker_masks[sticker_key][y, x] = 1
+                    elif object_name in hand_names:
+                        visibility[y, x] = 2 if phase == 0.5 else visibility[y, x]
+                    elif object_name in secondary_cube_names:
+                        visibility[y, x] = 3 if phase == 0.5 else visibility[y, x]
     finally:
+        if motion is not None:
+            motion.set_time(0.5)
         for obj, hide_render, hide_viewport, hide in original_visibility:
             obj.hide_render = hide_render
             obj.hide_viewport = hide_viewport
             obj.hide_set(hide)
         bpy.context.view_layer.update()
 
+    if motion is not None:
+        motion.sticker_exposure_masks = swept_masks
     return visibility, sticker_masks
 
 
@@ -6502,11 +6615,9 @@ def sticker_keypoint_specs(main_cube_roots: list[bpy.types.Object]) -> list[dict
             spec["mask_key"] = obj.name
             spec["face_candidates"] = face_candidates
             spec["polygon_indices"] = [
-                int(polygon.index)
+                polygon_index
                 for candidate in face_candidates
                 for polygon_index in candidate["polygon_indices"]
-                for polygon in polygons
-                if int(polygon.index) == int(polygon_index)
             ]
             specs.append(spec)
 
@@ -6559,11 +6670,9 @@ def sticker_keypoint_specs(main_cube_roots: list[bpy.types.Object]) -> list[dict
                 spec["mask_key"] = f"{obj.name}:{material_name}"
                 spec["face_candidates"] = face_candidates
                 spec["polygon_indices"] = [
-                    int(polygon.index)
+                    polygon_index
                     for candidate in face_candidates
                     for polygon_index in candidate["polygon_indices"]
-                    for polygon in material_polygons
-                    if int(polygon.index) == int(polygon_index)
                 ]
                 specs.append(spec)
     return specs
@@ -6633,7 +6742,7 @@ def select_sticker_face_spec(
     candidates = physical_sticker_face_candidates(spec)
     if not candidates:
         return spec
-    if not isinstance(visible_mask, np.ndarray) or not np.any(visible_mask):
+    if len(candidates) == 1 or not isinstance(visible_mask, np.ndarray) or not np.any(visible_mask):
         return {**spec, **candidates[0], "name": spec["name"], "mask_key": spec["mask_key"]}
     best_candidate = candidates[0]
     best_overlap = -1
@@ -6652,13 +6761,12 @@ def select_sticker_face_spec(
     }
 
 
-def sticker_point_visibility(is_occluded: bool, visible_area_ratio: float) -> int:
-    """A labeled occluded sticker still supplies color evidence at >=10% area."""
-    if not is_occluded:
-        return POINT_VISIBILITY_VISIBLE
-    if visible_area_ratio >= STICKER_KEYPOINT_MIN_VISIBLE_AREA_RATIO:
-        return POINT_VISIBILITY_LABELED_OCCLUDED
-    return POINT_VISIBILITY_UNLABELED
+def sticker_point_visibility(is_occluded: bool, visible_pixels: float, minimum_pixels: float,
+                             center_has_clear_support: bool = True) -> int:
+    """Gate on a clear patch, then distinguish visible and inferred centers."""
+    if visible_pixels < minimum_pixels:
+        return POINT_VISIBILITY_UNLABELED
+    return POINT_VISIBILITY_LABELED_OCCLUDED if is_occluded or not center_has_clear_support else POINT_VISIBILITY_VISIBLE
 
 
 def sticker_keypoint_bbox(
@@ -6699,6 +6807,11 @@ def render_sticker_keypoints(
     height: int,
     landmark_lines: list[str] | None = None,
     landmark_pose_objects: list[dict[str, object]] | None = None,
+    motion: NativeMotionBlur | None = None,
+    prepared_specs: list[dict[str, object]] | None = None,
+    rendered_masks: dict[str, object] | None = None,
+    min_visible_pixels: float | None = None,
+    min_pixel_coverage: float = DEFAULT_MIN_STICKER_PIXEL_COVERAGE,
 ) -> tuple[list[str], dict[str, object]]:
     """Write combined landmark and sticker-center YOLO pose instances."""
     try:
@@ -6706,14 +6819,21 @@ def render_sticker_keypoints(
     except ImportError:
         raise RuntimeError("NumPy is required for sticker keypoint labels.") from None
 
-    specs = sticker_keypoint_specs(main_cube_roots)
-    _visibility, sticker_masks = render_visibility_class_map(
-        main_cube_roots,
-        hand_roots,
-        width,
-        height,
-    )
+    if motion is not None:
+        motion.set_time(0.5)
+    specs = prepared_specs if prepared_specs is not None else sticker_keypoint_specs(main_cube_roots)
+    if min_visible_pixels is None:
+        min_visible_pixels = DEFAULT_MIN_VISIBLE_STICKER_PIXELS
+    if rendered_masks is not None:
+        sticker_masks = rendered_masks
+        if motion is not None:
+            motion.sticker_exposure_masks = sticker_masks
+    else:
+        _visibility, sticker_masks = render_visibility_class_map(
+            main_cube_roots, hand_roots, width, height, motion=motion, sticker_only=True,
+        )
     depsgraph = bpy.context.evaluated_depsgraph_get()
+    cube_mesh_names = cube_render_mesh_names(main_cube_roots)
     camera = get_camera()
     scene = bpy.context.scene
     lines = []
@@ -6724,20 +6844,27 @@ def render_sticker_keypoints(
         "excluded": 0,
         "out_of_frame": 0,
         "angle_filtered": 0,
+        "area_filtered": 0,
     }
     for base_spec in specs:
+        if motion is not None:
+            motion.set_time(0.5)
         visible_mask = sticker_masks.get(base_spec["mask_key"])
+        clear_mask, support = clear_sticker_support(visible_mask, min_pixel_coverage)
+        clear_area = support["largest_clear_component_pixels"]
+        if clear_area < min_visible_pixels:
+            counts["area_filtered"] += 1
+            counts["excluded"] += 1
+            continue
         spec = select_sticker_face_spec(base_spec, visible_mask, width, height)
+        motion_metadata = {}
+        if motion is not None:
+            spec, projected, motion_metadata = motion.project_spec(
+                spec, lambda point: object_occluding_point(point, depsgraph, cube_mesh_names, motion.label_raycaster)
+            )
+        else:
+            projected = project_world_point(spec["point"], camera, scene)
         point = spec["point"]
-        projected = project_world_point(point, camera, scene)
-        projected_mask = projected_sticker_area_mask(spec, width, height)
-        projected_area = int(np.count_nonzero(projected_mask))
-        visible_area = (
-            int(np.count_nonzero(visible_mask))
-            if isinstance(visible_mask, np.ndarray)
-            else 0
-        )
-        area_ratio = visible_area / projected_area if projected_area > 0 else 0.0
         if projected is None:
             counts["out_of_frame"] += 1
             counts["excluded"] += 1
@@ -6751,9 +6878,16 @@ def render_sticker_keypoints(
             counts["angle_filtered"] += 1
             counts["excluded"] += 1
             continue
-        occluded_by = object_occluding_point(point, depsgraph)
-        is_occluded = occluded_by is not None
-        visibility = sticker_point_visibility(is_occluded, area_ratio)
+        occluded_by = (
+            motion_metadata["exposure_occluders_start_mid_end"][1]
+            if motion is not None else object_occluding_point(point, depsgraph, cube_mesh_names)
+        )
+        geometry_occluded = occluded_by is not None
+        center_coverage = coverage_at_point(visible_mask, projected)
+        center_has_clear_support = center_coverage >= min_pixel_coverage
+        is_occluded = geometry_occluded or not center_has_clear_support
+        visibility = sticker_point_visibility(geometry_occluded, clear_area, min_visible_pixels,
+                                              center_has_clear_support)
         if visibility == POINT_VISIBILITY_VISIBLE:
             counts["visible"] += 1
         elif visibility == POINT_VISIBILITY_LABELED_OCCLUDED:
@@ -6761,7 +6895,12 @@ def render_sticker_keypoints(
         else:
             counts["excluded"] += 1
             continue
-        bbox = sticker_keypoint_bbox(visible_mask, projected, width, height)
+        bbox = sticker_keypoint_bbox(clear_mask, projected, width, height)
+        # A partly occluded sticker center may lie outside its visible support.
+        # Keep the supervised keypoint inside its training object box.
+        x0, y0 = min(bbox[0] - bbox[2] / 2, projected[0]), min(bbox[1] - bbox[3] / 2, projected[1])
+        x1, y1 = max(bbox[0] + bbox[2] / 2, projected[0]), max(bbox[1] + bbox[3] / 2, projected[1])
+        bbox = ((x0 + x1) / 2, (y0 + y1) / 2, x1 - x0, y1 - y0)
         line = yolo_pose_line(
             STICKER_KEYPOINT_DATASET_CLASS_ID_OFFSET + int(spec["class_id"]),
             bbox[0],
@@ -6774,6 +6913,8 @@ def render_sticker_keypoints(
         )
         lines.append(line)
         keypoints.append({
+            **motion_metadata,
+            "bbox_xywh": list(bbox),
             "name": spec["name"],
             "source_object": spec["source_object"],
             "source_cubie": base_spec["source_cubie"],
@@ -6786,11 +6927,19 @@ def render_sticker_keypoints(
             "visibility": visibility,
             "occluded": is_occluded,
             "occluded_by": occluded_by,
-            "visible_area_pixels": visible_area,
-            "projected_area_pixels": projected_area,
-            "visible_area_ratio": area_ratio,
+            "geometry_occluded": geometry_occluded,
+            "occlusion_reason": "geometry" if geometry_occluded else (
+                "insufficient_render_coverage_at_center" if is_occluded else None
+            ),
+            "center_render_coverage": center_coverage,
+            "center_has_clear_support": center_has_clear_support,
+            **support,
+            "min_visible_pixels": min_visible_pixels,
+            "min_pixel_coverage": min_pixel_coverage,
         })
 
+    if motion is not None:
+        motion.set_time(0.5)
     combined_lines = [*(landmark_lines or []), *lines]
     label_path.parent.mkdir(parents=True, exist_ok=True)
     label_path.write_text(
@@ -6812,7 +6961,10 @@ def render_sticker_keypoints(
         "sticker_class_names": list(STICKER_KEYPOINT_CLASS_NAMES),
         "keypoint_shape": [1, 3],
         "min_face_plane_angle_degrees": STICKER_KEYPOINT_MIN_PLANE_ANGLE_DEGREES,
-        "min_visible_area_ratio_for_occluded": STICKER_KEYPOINT_MIN_VISIBLE_AREA_RATIO,
+        "min_visible_pixels": min_visible_pixels,
+        "min_pixel_coverage": min_pixel_coverage,
+        "visibility_policy": "connected_clear_patch_with_3x3_core",
+        "visibility_mask_source": "render_cryptomatte" if rendered_masks is not None else "geometric_rays",
         "keypoints": keypoints,
         "landmark_keypoints": [
             keypoint
@@ -6851,8 +7003,10 @@ def write_sticker_keypoint_mask(
         color = STICKER_KEYPOINT_MASK_COLORS[class_id]
         x, y = keypoint["pixel_point"]
         center = (round(float(x)), round(float(y)))
-        cv2.circle(output, center, outline_radius, (0, 0, 0), thickness=-1, lineType=cv2.LINE_AA)
-        cv2.circle(output, center, point_radius, color, thickness=-1, lineType=cv2.LINE_AA)
+        visible = int(keypoint["visibility"]) == POINT_VISIBILITY_VISIBLE
+        cv2.circle(output, center, point_radius if not visible else outline_radius, (0, 0, 0),
+                   thickness=-1 if visible else 3, lineType=cv2.LINE_AA)
+        cv2.circle(output, center, point_radius, color, thickness=-1 if visible else 1, lineType=cv2.LINE_AA)
     path.parent.mkdir(parents=True, exist_ok=True)
     if not write_image_file(path, output, cv2):
         raise RuntimeError(f"Could not write sticker keypoint mask: {path}")
@@ -7089,25 +7243,6 @@ def write_image_file(path: Path, image: object, cv2: object) -> bool:
     return True
 
 
-def object_transforms(objects: list[bpy.types.Object]) -> dict[str, tuple[Vector, Quaternion]]:
-    return {
-        obj.name: (obj.location.copy(), obj.rotation_quaternion.copy())
-        for obj in objects
-    }
-
-
-def restore_object_transforms(
-    objects: list[bpy.types.Object],
-    transforms: dict[str, tuple[Vector, Quaternion]],
-) -> None:
-    for obj in objects:
-        location, rotation = transforms[obj.name]
-        obj.location = location
-        obj.rotation_mode = "QUATERNION"
-        obj.rotation_quaternion = rotation
-    bpy.context.view_layer.update()
-
-
 def layer_turn_blur_object_axes(
     layer_state: dict[str, object],
     cube_pose: dict[str, object],
@@ -7165,189 +7300,30 @@ def layer_turn_blur_object_axes(
     return result
 
 
-def rotate_objects_around_origin(
-    objects: list[bpy.types.Object],
-    base_transforms: dict[str, tuple[Vector, Quaternion]],
-    axis: Vector,
-    angle_radians: float,
-) -> None:
-    rotation = Quaternion(axis, angle_radians)
-    for obj in objects:
-        base_location, base_rotation = base_transforms[obj.name]
-        obj.location = rotation @ base_location
-        obj.rotation_mode = "QUATERNION"
-        obj.rotation_quaternion = rotation @ base_rotation
-    bpy.context.view_layer.update()
-
-
-def set_rotational_blur_sample_transforms(
-    objects: list[bpy.types.Object],
-    base_transforms: dict[str, tuple[Vector, Quaternion]],
-    global_axis: Vector,
-    global_angle_radians: float,
-    local_angle_radians: float,
-    local_object_axes: dict[str, tuple[Vector, float]],
-    local_pivot: Vector | None = None,
-) -> None:
-    """Apply separate whole-scene and localized motion to one blur sample."""
-    global_rotation = Quaternion(global_axis, global_angle_radians)
-    if local_pivot is None:
-        local_pivot = Vector((0.0, 0.0, 0.0))
-    for obj in objects:
-        base_location, base_rotation = base_transforms[obj.name]
-        local_motion = local_object_axes.get(obj.name)
-        if local_motion is not None:
-            local_axis, local_magnitude_scale = local_motion
-            motion_rotation = Quaternion(
-                local_axis,
-                local_angle_radians * local_magnitude_scale,
-            )
-            obj.location = local_pivot + motion_rotation @ (base_location - local_pivot)
-        else:
-            motion_rotation = global_rotation
-            obj.location = motion_rotation @ base_location
-        obj.rotation_mode = "QUATERNION"
-        obj.rotation_quaternion = motion_rotation @ base_rotation
-    bpy.context.view_layer.update()
-
-
-def rotational_blur_sample_angles(magnitude_degrees: float, samples: int) -> list[float]:
-    magnitude_radians = math.radians(magnitude_degrees)
-    return [
-        ((sample_index / (samples - 1)) - 0.5) * magnitude_radians
-        for sample_index in range(samples)
-    ]
-
-
-def average_rendered_pngs(sample_paths: list[Path], output_path: Path) -> None:
-    try:
-        import cv2
-        import numpy as np
-    except ImportError:
-        raise RuntimeError(
-            "OpenCV and NumPy are required to write rotational blur renders. "
-            "Install cv2 and numpy in Blender's Python environment."
-        ) from None
-
-    accumulator = None
-    for sample_path in sample_paths:
-        image = read_image_file(sample_path, cv2, np, cv2.IMREAD_UNCHANGED)
-        if image is None:
-            raise RuntimeError(f"Could not read rendered blur sample: {sample_path}")
-        image_float = image.astype(np.float32)
-        accumulator = image_float if accumulator is None else accumulator + image_float
-
-    averaged = np.clip(accumulator / len(sample_paths), 0, 255).astype(np.uint8)
-    if not write_image_file(output_path, averaged, cv2):
-        raise RuntimeError(f"Could not write averaged rotational blur render: {output_path}")
-
-
-def render_cube_rotational_blur_png(
-    path: Path,
-    objects: list[bpy.types.Object],
-    probability: float,
-    max_degrees: float,
-    samples: int,
-    local_object_axes: dict[str, tuple[Vector, float]] | None = None,
-    local_pivot: Vector | None = None,
-) -> dict[str, object] | None:
-    if probability <= 0.0 or max_degrees <= 0.0 or samples < 2 or random.random() >= probability:
-        render_png(path)
-        return None
-
-    axis = random_point_on_unit_sphere()
-    # Keep the whole-image blur in the requested 3-8 degree range. Objects in
-    # local_object_axes receive the larger range around their layer-turn axis,
-    # with a per-object scale for the less-coupled hand motion.
-    global_min_degrees = min(GLOBAL_ROTATIONAL_BLUR_DEGREES_RANGE[0], max_degrees)
-    global_max_degrees = min(GLOBAL_ROTATIONAL_BLUR_DEGREES_RANGE[1], max_degrees)
-    global_magnitude_degrees = random.uniform(
-        global_min_degrees,
-        max(global_min_degrees, global_max_degrees),
+def sample_native_motion_blur(
+    objects, *, probability, max_degrees, motion_steps, local_object_axes, pivot,
+    rolling_shutter_probability=DEFAULT_ROLLING_SHUTTER_PROBABILITY,
+    exposure_fraction_range=DEFAULT_ROLLING_EXPOSURE_FRACTION_RANGE,
+    shutter=DEFAULT_BLUR_SHUTTER,
+):
+    """Create a disposable animation; the caller renders RGB exactly once."""
+    enabled = max_degrees > 0 and random.random() < probability
+    global_degrees = random.uniform(
+        min(GLOBAL_ROTATIONAL_BLUR_DEGREES_RANGE[0], max_degrees),
+        min(GLOBAL_ROTATIONAL_BLUR_DEGREES_RANGE[1], max_degrees),
+    ) if enabled else 0.0
+    local_degrees = min(MAX_LOCAL_ROTATIONAL_BLUR_DEGREES, random.uniform(
+        max_degrees * LOCAL_ROTATIONAL_BLUR_FRACTION_RANGE[0],
+        max_degrees * LOCAL_ROTATIONAL_BLUR_FRACTION_RANGE[1],
+    )) if enabled and local_object_axes else 0.0
+    return NativeMotionBlur(
+        objects, pivot=pivot, global_axis=random_point_on_unit_sphere(),
+        global_degrees=global_degrees, local_axes=local_object_axes,
+        local_degrees=local_degrees, enabled=enabled,
+        rolling=random.random() < rolling_shutter_probability,
+        shutter=shutter, exposure_fraction=random.uniform(*exposure_fraction_range),
+        motion_steps=motion_steps,
     )
-    available_object_names = {obj.name for obj in objects}
-    local_object_axes = {
-        name: (axis.normalized(), float(magnitude_scale))
-        for name, (axis, magnitude_scale) in (local_object_axes or {}).items()
-        if name in available_object_names and axis.length_squared > 1e-12
-    }
-    local_magnitude_degrees = (
-        min(
-            MAX_LOCAL_ROTATIONAL_BLUR_DEGREES,
-            random.uniform(
-                max_degrees * LOCAL_ROTATIONAL_BLUR_FRACTION_RANGE[0],
-                max_degrees * LOCAL_ROTATIONAL_BLUR_FRACTION_RANGE[1],
-            ),
-        )
-        if local_object_axes
-        else global_magnitude_degrees
-    )
-    base_transforms = object_transforms(objects)
-    sample_paths = []
-    blur_error = None
-
-    try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        with tempfile.TemporaryDirectory(prefix=".blur-", dir=path.parent) as temp_dir:
-            temp_path = Path(temp_dir)
-            global_angles = rotational_blur_sample_angles(global_magnitude_degrees, samples)
-            local_angles = rotational_blur_sample_angles(local_magnitude_degrees, samples)
-            for sample_index, (global_angle, local_angle) in enumerate(zip(global_angles, local_angles)):
-                set_rotational_blur_sample_transforms(
-                    objects,
-                    base_transforms,
-                    axis,
-                    global_angle,
-                    local_angle,
-                    local_object_axes,
-                    local_pivot=local_pivot,
-                )
-                sample_path = temp_path / f"rotational_blur_{sample_index:03d}.png"
-                try:
-                    render_png(sample_path)
-                except (OSError, RuntimeError) as error:
-                    print(
-                        f"Blur subframe {sample_index + 1}/{samples} for {path.name} failed. "
-                        f"Retrying once. {error}",
-                        file=sys.stderr,
-                        flush=True,
-                    )
-                    render_png(sample_path)
-                sample_paths.append(sample_path)
-
-            averaged_path = temp_path / "averaged.png"
-            average_rendered_pngs(sample_paths, averaged_path)
-            averaged_path.replace(path)
-    except (OSError, RuntimeError) as error:
-        blur_error = error
-    finally:
-        restore_object_transforms(objects, base_transforms)
-
-    if blur_error is not None:
-        print(
-            f"Rotational blur failed for {path.name}. Rendering the base pose. {blur_error}",
-            file=sys.stderr,
-            flush=True,
-        )
-        render_png(path)
-        return None
-
-    return {
-        "axis": [axis.x, axis.y, axis.z],
-        "magnitude_degrees": global_magnitude_degrees,
-        "global_magnitude_degrees": global_magnitude_degrees,
-        "local_magnitude_degrees": local_magnitude_degrees if local_object_axes else None,
-        "hand_local_magnitude_degrees": (
-            local_magnitude_degrees * HAND_LOCAL_ROTATIONAL_BLUR_FRACTION
-            if any(
-                magnitude_scale < 1.0
-                for _axis, magnitude_scale in local_object_axes.values()
-            )
-            else None
-        ),
-        "local_object_count": len(local_object_axes),
-        "samples": samples,
-    }
 
 
 def odd_kernel(size: int) -> int:
@@ -8416,6 +8392,8 @@ def ray_to_point(camera: bpy.types.Object, point: Vector) -> tuple[Vector, Vecto
 def object_occluding_point(
     point: Vector,
     depsgraph: bpy.types.Depsgraph,
+    cube_mesh_names: set[str] | None = None,
+    raycaster: LabelRaycaster | None = None,
 ) -> str | None:
     """Return the first render-visible object hit strictly before ``point``.
 
@@ -8425,20 +8403,22 @@ def object_occluding_point(
     """
     scene = bpy.context.scene
     camera = get_camera()
-    cube_mesh_names = cube_render_mesh_names([
-        *cube_objects(),
-        *core_fill_objects(),
-    ])
+    if cube_mesh_names is None:
+        cube_mesh_names = cube_render_mesh_names([
+            *cube_objects(),
+            *core_fill_objects(),
+        ])
     origin, direction, point_distance = ray_to_point(camera, point)
     traveled = 0.0
     epsilon = 0.001
     while traveled < point_distance - KEYPOINT_DISTANCE_TOLERANCE:
-        hit, location, _normal, _polygon_index, hit_object, _matrix = scene.ray_cast(
-            depsgraph,
-            origin,
-            direction,
-            distance=(point_distance - traveled) + KEYPOINT_DISTANCE_TOLERANCE,
-        )
+        max_distance = (point_distance - traveled) + KEYPOINT_DISTANCE_TOLERANCE
+        if raycaster is not None:
+            hit, location, _normal, _polygon_index, hit_object, _matrix = raycaster.ray_cast(origin, direction, max_distance)
+        else:
+            hit, location, _normal, _polygon_index, hit_object, _matrix = scene.ray_cast(
+                depsgraph, origin, direction, distance=max_distance,
+            )
         if not hit or hit_object is None:
             return None
 
@@ -9509,12 +9489,16 @@ def render_pose_keypoints(
     cube_pose: dict[str, object] | None = None,
     visibility_class_map: object | None = None,
     include_partial_turn_intersections: bool = False,
+    motion: NativeMotionBlur | None = None,
 ) -> tuple[list[str], list[dict[str, object]], dict[str, object]]:
+    if motion is not None:
+        motion.set_time(0.5)
     scene = bpy.context.scene
     camera = get_camera()
     width = scene.render.resolution_x
     height = scene.render.resolution_y
     depsgraph = bpy.context.evaluated_depsgraph_get()
+    cube_mesh_names = cube_render_mesh_names([*cube_objects(), *core_fill_objects()])
     visible_hand_names = {
         obj.name
         for obj in hand_objects().values()
@@ -9549,6 +9533,13 @@ def render_pose_keypoints(
         "occluded_labeled": 0,
     }
     for index, spec in enumerate(keypoint_specs):
+        motion_metadata = {}
+        if motion is not None:
+            spec, projected, motion_metadata = motion.project_spec(
+                spec, lambda point: object_occluding_point(point, depsgraph, cube_mesh_names, motion.label_raycaster)
+            )
+        else:
+            projected = project_world_point(spec["point"], camera, scene)
         point = spec["point"]
         if not isinstance(point, Vector):
             continue
@@ -9560,7 +9551,6 @@ def render_pose_keypoints(
             else min_plane_angle_degrees
         )
         normals = spec["normals"]
-        projected = project_world_point(point, camera, scene)
         hand_occluded = False
         occluded_by = None
         interior_seam_visible = False
@@ -9601,9 +9591,9 @@ def render_pose_keypoints(
             candidate_counts["projected"] += 1
             if interior_seam_visible:
                 candidate_counts["interior_seam_visible"] += 1
-            occluded_by = object_occluding_point(
-                point,
-                depsgraph,
+            occluded_by = (
+                motion_metadata["exposure_occluders_start_mid_end"][1]
+                if motion is not None else object_occluding_point(point, depsgraph, cube_mesh_names)
             )
             hand_occluded = occluded_by in visible_hand_names
             if occluded_by is not None:
@@ -9623,6 +9613,7 @@ def render_pose_keypoints(
 
         projected_by_name[name] = (x, y, visibility)
         metadata_by_name[name] = {
+            **motion_metadata,
             "index": index,
             "name": name,
             "class": spec.get("class"),
@@ -9643,6 +9634,8 @@ def render_pose_keypoints(
             "interior_seam_visible": interior_seam_visible,
         }
 
+    if motion is not None:
+        motion.set_time(0.5)
     for point_index, spec in enumerate(keypoint_specs, start=1):
         name = str(spec["name"])
         line, pose_object = pose_object_from_keypoints(
@@ -10040,6 +10033,13 @@ def generate_dataset(
     degrade_probability: float,
     hard_case: str = DEFAULT_HARD_CASE,
     nvidia_gpu: bool = False,
+    rolling_shutter_probability: float = DEFAULT_ROLLING_SHUTTER_PROBABILITY,
+    rolling_exposure_fraction_range: tuple[float, float] = DEFAULT_ROLLING_EXPOSURE_FRACTION_RANGE,
+    blur_shutter: float = DEFAULT_BLUR_SHUTTER,
+    preview_callback: Callable[[Path, NativeMotionBlur], None] | None = None,
+    label_raycasts: str = "render",
+    min_visible_sticker_pixels: float | None = None,
+    min_sticker_pixel_coverage: float = DEFAULT_MIN_STICKER_PIXEL_COVERAGE,
 ) -> None:
     if (width, height) not in RFDETR_KEYPOINT_DATASET_RESOLUTIONS:
         raise ValueError(
@@ -10066,8 +10066,10 @@ def generate_dataset(
                 "generation_mode": "standard",
                 "blur_policy": {
                     "cube_rotational_blur": True,
+                    "method": "cycles_native_animation",
+                    "label_policy": "row_exposure_midpoint",
                     "post_render_gaussian_blur": True,
-                    "post_render_motion_blur": True,
+                    "post_render_motion_blur": False,
                     "other_post_render_augmentations": [
                         "rescale",
                         "sensor_noise",
@@ -10096,7 +10098,12 @@ def generate_dataset(
                     "occluded": POINT_VISIBILITY_LABELED_OCCLUDED,
                     "excluded": POINT_VISIBILITY_UNLABELED,
                 },
-                "occluded_min_visible_sticker_area_ratio": STICKER_KEYPOINT_MIN_VISIBLE_AREA_RATIO,
+                "min_visible_sticker_pixels": (
+                    min_visible_sticker_pixels if min_visible_sticker_pixels is not None
+                    else DEFAULT_MIN_VISIBLE_STICKER_PIXELS
+                ),
+                "min_sticker_pixel_coverage": min_sticker_pixel_coverage,
+                "sticker_visibility_policy": "connected_clear_patch_with_3x3_core",
                 "mask_output": (
                     "Rendered image with landmark keypoints and color-coded "
                     "sticker-center keypoints."
@@ -10388,7 +10395,6 @@ def generate_dataset(
             )
 
         try:
-            render_objects = list(objects) + list(hand_rigs.values())
             localized_blur_object_axes = layer_turn_blur_object_axes(
                 layer_state,
                 cube_pose,
@@ -10398,47 +10404,92 @@ def generate_dataset(
                     if not rig.hide_render and not rig.hide_get()
                 },
             )
-            # Keep the local blur set limited to the actual partial-turn
-            # direction(s). Hands remain in this set at a reduced magnitude.
-            rotational_blur = render_cube_rotational_blur_png(
-                image_path,
-                render_objects,
+            with sample_native_motion_blur(
+                list(objects) + core_objects + list(hand_rigs.values()),
                 probability=cube_rotational_blur_probability,
                 max_degrees=max_cube_rotational_blur_degrees,
-                samples=cube_rotational_blur_samples,
+                motion_steps=cube_rotational_blur_samples,
                 local_object_axes=localized_blur_object_axes,
-                local_pivot=Vector(cube_pose["translation"]),
-            )
-            camera_degradation = apply_camera_degradation(
-                image_path,
-                probability=degrade_probability,
-            )
-            sticker_roots = list(objects) + core_objects
-            cube_visibility_states = set_mesh_objects_render_visible(sticker_roots)
-            try:
-                landmark_lines, landmark_pose_objects, landmark_metadata = render_pose_keypoints(
-                    path=None,
-                    image_path=None,
-                    include_occluded_keypoints=False,
-                    layer_state=layer_state,
-                    cube_pose=cube_pose,
-                    include_partial_turn_intersections=False,
-                )
-                sticker_lines, sticker_keypoint_metadata = render_sticker_keypoints(
-                    pose_label_path,
-                    mask_path,
+                pivot=Vector(cube_pose["translation"]),
+                rolling_shutter_probability=rolling_shutter_probability,
+                exposure_fraction_range=rolling_exposure_fraction_range,
+                shutter=blur_shutter,
+            ) as animation:
+                motion = animation if animation.enabled else None
+                sticker_roots = list(objects) + core_objects
+                prepared_specs = None
+                rendered_masks = None
+                label_setup_seconds = 0.0
+                capture = RenderedVisibility(bpy.context.scene) if label_raycasts == "render" else nullcontext(None)
+                with capture as rendered_visibility:
+                    render_started = time.perf_counter()
+                    render_png(image_path)
+                    render_seconds = time.perf_counter() - render_started
+                    if rendered_visibility is not None:
+                        setup_started = time.perf_counter()
+                        prepared_specs = sticker_keypoint_specs(sticker_roots)
+                        source_classes = {}
+                        for spec in prepared_specs:
+                            source_classes.setdefault(spec["source_object"], set()).add(spec["class_id"])
+                        # An object matte cannot separate legacy multi-color
+                        # material-slot stickers sharing one mesh.
+                        if all(len(classes) == 1 for classes in source_classes.values()):
+                            coverage = rendered_visibility.read(source_classes)
+                            rendered_masks = {spec["mask_key"]: coverage[spec["source_object"]] for spec in prepared_specs}
+                        label_setup_seconds = time.perf_counter() - setup_started
+                rotational_blur = animation.metadata
+                if rotational_blur is not None and rendered_masks is not None:
+                    rotational_blur["bbox_policy"] = "rendered_cryptomatte_support"
+                if preview_callback is not None:
+                    preview_callback(image_path, animation)
+                camera_degradation = apply_camera_degradation(
                     image_path,
-                    sticker_roots,
-                    list(hand_rigs.values()),
-                    width,
-                    height,
-                    landmark_lines=landmark_lines,
-                    landmark_pose_objects=landmark_pose_objects,
+                    probability=degrade_probability,
                 )
-                sticker_keypoint_metadata["landmark_metadata"] = landmark_metadata
-                pose_label_valid = True
-            finally:
-                restore_mesh_object_visibility(cube_visibility_states)
+                cube_visibility_states = set_mesh_objects_render_visible(sticker_roots)
+                labels_started = time.perf_counter()
+                print(f"[{stem}] RGB rendered in {render_seconds:.2f}s; generating labels...", flush=True)
+                try:
+                    if motion is not None and label_raycasts in ("cached", "render"):
+                        motion.set_time(0.5)
+                        motion.label_raycaster = LabelRaycaster.build(
+                            bpy.context.evaluated_depsgraph_get(), motion, sticker_roots,
+                            sticker_polygon_keys(sticker_roots),
+                        )
+                    label_visibility_backend = "cached_bvh" if motion is not None and motion.label_raycaster is not None else "blender_scene"
+                    if rendered_masks is not None:
+                        label_visibility_backend = "render_cryptomatte"
+                    landmark_lines, landmark_pose_objects, landmark_metadata = render_pose_keypoints(
+                        path=None,
+                        image_path=None,
+                        include_occluded_keypoints=False,
+                        layer_state=layer_state,
+                        cube_pose=cube_pose,
+                        include_partial_turn_intersections=False,
+                        motion=motion,
+                    )
+                    sticker_lines, sticker_keypoint_metadata = render_sticker_keypoints(
+                        pose_label_path,
+                        mask_path,
+                        image_path,
+                        sticker_roots,
+                        list(hand_rigs.values()),
+                        width,
+                        height,
+                        landmark_lines=landmark_lines,
+                        landmark_pose_objects=landmark_pose_objects,
+                        motion=motion,
+                        prepared_specs=prepared_specs,
+                        rendered_masks=rendered_masks,
+                        min_visible_pixels=min_visible_sticker_pixels,
+                        min_pixel_coverage=min_sticker_pixel_coverage,
+                    )
+                    sticker_keypoint_metadata["landmark_metadata"] = landmark_metadata
+                    pose_label_valid = True
+                    label_visibility_fallbacks = motion.label_raycaster.fallback_queries if motion is not None and motion.label_raycaster is not None else 0
+                finally:
+                    restore_mesh_object_visibility(cube_visibility_states)
+                label_seconds = label_setup_seconds + time.perf_counter() - labels_started
         finally:
             restore_hand_objects(hands, hand_states)
 
@@ -10446,10 +10497,18 @@ def generate_dataset(
             "active_random_seed": ACTIVE_RANDOM_SEED,
             "hard_case": active_hard_case,
             "generation_mode": "standard",
+            "generation_timings": {
+                "rgb_render_seconds": render_seconds,
+                "label_seconds": label_seconds,
+            },
+            "label_visibility_backend": label_visibility_backend,
+            "label_visibility_fallback_queries": label_visibility_fallbacks,
             "blur_policy": {
                 "cube_rotational_blur": True,
+                "method": "cycles_native_animation",
+                "label_policy": "row_exposure_midpoint",
                 "post_render_gaussian_blur": True,
-                "post_render_motion_blur": True,
+                "post_render_motion_blur": False,
             },
             "hard_case_sampling": {
                 "mode": "automatic" if auto_sample_hard_case else "fixed",
@@ -10504,7 +10563,8 @@ def generate_dataset(
             f"with {metadata_entry['objects']} combined keypoints, "
             f"{blend_asset_count} blend background assets {blend_asset_sources}, "
             f"{'with' if rotational_blur else 'without'} rotational blur "
-            f"and {'with' if camera_degradation else 'without'} camera degradation"
+            f"and {'with' if camera_degradation else 'without'} camera degradation; "
+            f"RGB {render_seconds:.2f}s, labels {label_seconds:.2f}s"
         )
 
     # Existing datasets may have records only in the combined file. Include
@@ -10571,11 +10631,26 @@ def cli_args() -> argparse.Namespace:
         help="Maximum random rotational blur arc in degrees.",
     )
     parser.add_argument(
-        "--cube-rotational-blur-samples",
+        "--motion-steps", "--cube-rotational-blur-samples",
+        dest="cube_rotational_blur_samples",
+        choices=range(1, 8),
         type=int,
         default=DEFAULT_CUBE_ROTATIONAL_BLUR_SAMPLES,
-        help="Number of sub-exposure renders averaged for rotational blur.",
+        help="Cycles motion steps (1..7); RGB is rendered once. Old flag name remains an alias.",
     )
+    parser.add_argument("--rolling-shutter-probability", type=float, default=DEFAULT_ROLLING_SHUTTER_PROBABILITY)
+    parser.add_argument("--rolling-exposure-fraction", type=float, nargs=2,
+                        default=DEFAULT_ROLLING_EXPOSURE_FRACTION_RANGE, metavar=("MIN", "MAX"),
+                        help="Per-row exposure fraction of the total shutter interval; remaining time is readout across the ROI.")
+    parser.add_argument("--blur-shutter", type=float, default=DEFAULT_BLUR_SHUTTER,
+                        help="Total Cycles motion interval in frames, centered on the reference pose.")
+    parser.add_argument("--label-visibility", "--label-raycasts", dest="label_raycasts",
+                        choices=("render", "cached", "scene"), default="render",
+                        help="Retrieve masks from the RGB render (default); cached/scene use geometric visibility queries.")
+    parser.add_argument("--min-visible-sticker-pixels", type=float, default=DEFAULT_MIN_VISIBLE_STICKER_PIXELS,
+                        help="Minimum connected clear sticker pixels at output resolution (default: 25).")
+    parser.add_argument("--min-sticker-pixel-coverage", type=float, default=DEFAULT_MIN_STICKER_PIXEL_COVERAGE,
+                        help="Minimum per-pixel rendered coverage for clear sticker support (default: 0.6).")
     parser.add_argument(
         "--degrade-probability",
         type=float,
@@ -10613,6 +10688,17 @@ def cli_args() -> argparse.Namespace:
     args = parser.parse_args(argv[argv.index("--") + 1 :] if "--" in argv else [])
     if not 0.0 <= args.mixed_lighting_probability <= 1.0:
         parser.error("--mixed-lighting-probability must be between 0 and 1")
+    for name in ("cube_rotational_blur_probability", "degrade_probability", "rolling_shutter_probability"):
+        if not 0 <= getattr(args, name) <= 1:
+            parser.error(f"--{name.replace('_', '-')} must be between 0 and 1")
+    if not 0 < args.rolling_exposure_fraction[0] <= args.rolling_exposure_fraction[1] <= 1:
+        parser.error("--rolling-exposure-fraction requires 0 < MIN <= MAX <= 1")
+    if args.blur_shutter <= 0 or args.max_cube_rotational_blur_degrees < 0:
+        parser.error("--blur-shutter must be positive and --max-cube-rotational-blur-degrees nonnegative")
+    if args.min_visible_sticker_pixels is not None and (not math.isfinite(args.min_visible_sticker_pixels) or args.min_visible_sticker_pixels <= 0):
+        parser.error("--min-visible-sticker-pixels must be positive")
+    if not 0 < args.min_sticker_pixel_coverage <= 1:
+        parser.error("--min-sticker-pixel-coverage must be in (0, 1]")
     return args
 
 
@@ -10642,6 +10728,12 @@ def main() -> None:
         degrade_probability=args.degrade_probability,
         hard_case=DEFAULT_HARD_CASE,
         nvidia_gpu=args.gpu,
+        rolling_shutter_probability=args.rolling_shutter_probability,
+        rolling_exposure_fraction_range=tuple(args.rolling_exposure_fraction),
+        blur_shutter=args.blur_shutter,
+        label_raycasts=args.label_raycasts,
+        min_visible_sticker_pixels=args.min_visible_sticker_pixels,
+        min_sticker_pixel_coverage=args.min_sticker_pixel_coverage,
     )
 
 
