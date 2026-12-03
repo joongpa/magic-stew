@@ -12,6 +12,7 @@ are `corner`, `corner-edge`, `corner-edge-center`, `white`, `yellow`, `orange`,
   Cryptomatte passes without an extra render or optional EXR dependency.
 - `sticker_visibility.py`: filters faint trails and thin slivers using clear
   connected patches and samples rendered coverage at sticker centers.
+- `sticker_palette.py`: samples sticker shades and checks color separation.
 - `train_yolo11n_keypoints_local.py`: YOLO11/YOLO26 pose training and dataset preparation.
 - `synthetic-assets/`: scene libraries, hand assets, textures, and printed graphics.
 
@@ -47,6 +48,21 @@ blender model-support/synthetic-assets/cube.blend --background \
 
 Output defaults to `model-support/data/synthetic_cube_dataset/`, with `images/`,
 `pose/`, and a class manifest. Use `--output-dir` to change the destination.
+
+## Sticker colors and lighting
+
+The generator samples class-specific sticker shades per cube alongside the
+original reference palettes. It checks all 15 color pairs before applying the
+palette. The closest pair must be at least 0.125 apart in Oklab under neutral
+light and 0.110 apart under each of two moderate warm and cool channel-gain
+checks. Sample metadata records the palette, RGB values and measured minimum
+distances. These checks apply to material colors. Strong casts, shadows and
+motion blur can still make stickers harder to distinguish in a render.
+
+Scene lighting includes neutral daylight, mild warm and cool indoor lighting,
+strong color casts, and mixed keys and fills. Mixed lighting defaults to 35%
+and can be adjusted with `--mixed-lighting-probability`. Exposure, ambient
+strength, and the relative color temperature of nearby lights also vary.
 
 ## Train or prepare only
 

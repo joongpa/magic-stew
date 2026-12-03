@@ -3,12 +3,14 @@ import { readFileSync } from "node:fs";
 import test from "node:test";
 import {
   decode,
+  decodePose,
   decodeCube,
   letterbox,
   rgbaToChw,
   RoiTracker,
   roiTransform,
 } from "./detector";
+import { groupStickerProposals } from "./sticker-groups";
 import type { ModelManifest, Settings } from "./detector";
 
 const manifest = JSON.parse(
@@ -101,6 +103,56 @@ test("class-aware NMS suppresses duplicates but retains coincident different cla
     ).map((d) => d.classId),
     [1, 0],
   );
+});
+
+test("pose inspection keeps landmark and pre-NMS sticker class scores without changing baseline detections", () => {
+  const white = row(3, 0.98);
+  white[4 + 4] = 0.3;
+  const corner = row(0, 0.4);
+  corner[5] = 0.31;
+  const data = tensor([
+    white, row(3, 0.96), row(4, 0.94, 0.98, 81),
+    row(4, 0.89), row(3, 0.95, 0.24),
+    row(7, 0.97, 0.98, 87), corner,
+  ]);
+  const dims = [1, 16, 7];
+  const baseline = decode(data, dims, t, manifest, settings);
+  const inspected = decodePose(data, dims, t, manifest, settings, true);
+  assert.deepEqual(inspected.detections.map(d => [d.classId, d.score, d.x, d.y]),
+    baseline.map(d => [d.classId, d.score, d.x, d.y]));
+  assert.deepEqual(inspected.detections.find(d => d.classId === 0)?.landmarkScores,
+    [0.4, 0.31, 0.01].map(Math.fround));
+  assert.equal(baseline.find(d => d.classId === 0)?.landmarkScores, undefined);
+  const proposals = inspected.stickerProposals!;
+  assert.deepEqual(proposals.map(p => p.classId), [3, 7, 3, 4]);
+  assert.equal(proposals[0].colorScores[1], Math.fround(0.3));
+  const groups = groupStickerProposals(proposals, inspected.stickerEvidence!);
+  assert.deepEqual(groups.map(g => [g.classId, g.x, g.proposalCount]), [[3, 80, 4], [7, 87, 1]]);
+  assert.equal(groups[0].colorScores[1], Math.fround(0.94));
+  assert.ok(groups[0].colorWeights[1] > 0.45);
+});
+
+test("sub-gate color evidence changes weights without admitting a new sticker", () => {
+  const data = tensor([
+    row(3, 0.98),
+    row(4, 0.86, 0.98, 81),
+    row(5, 0.20, 0.98, 79),
+    row(6, 0.89, 0.98, 120),
+    row(7, 0.80, 0.24),
+  ]);
+  const { stickerProposals, stickerEvidence } = decodePose(data, [1, 16, 5], t, manifest, settings, true);
+  assert.deepEqual(stickerProposals!.map(p => p.classId), [3]);
+  const groups = groupStickerProposals(stickerProposals!, stickerEvidence!);
+  assert.equal(groups.length, 1);
+  const [sticker] = groups;
+  assert.equal(sticker.classId, 3);
+  assert.equal(sticker.score, Math.fround(0.98));
+  assert.equal(sticker.belowGateCount, 2);
+  assert.equal(sticker.colorScores[1], Math.fround(0.86));
+  assert.equal(sticker.colorScores[2], Math.fround(0.20));
+  assert.ok(sticker.colorWeights[1] > 0.4);
+  assert.equal(sticker.colorScores[3], Math.fround(0.01));
+  assert.equal(sticker.colorScores[4], Math.fround(0.01));
 });
 
 test("NMS precedes presence filtering, matching the native prediction order", () => {

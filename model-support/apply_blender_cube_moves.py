@@ -47,6 +47,7 @@ from native_motion_blur import NativeMotionBlur
 from label_raycast import LabelRaycaster
 from rendered_visibility import RenderedVisibility
 from sticker_visibility import clear_sticker_support, coverage_at_point
+from sticker_palette import sample_sticker_palette, srgb_channel_to_linear
 
 VENV = PROJECT / ".venv"
 if not VENV.is_dir():
@@ -120,24 +121,27 @@ LIGHTING_SETUP_WEIGHTS = (
     ("desk_lamp", 0.24),
 )
 SUNLIGHT_WINDOW_PROBABILITY = 0.42
-# Yellow and blue dominate to stress discrimination between sticker colors.
 LIGHT_TEMPERATURE_PROFILES = (
     # name, probability, indoor sources, window daylight, tint target, tint amount
-    ("hard_yellow", 0.38, (2400.0, 3400.0), (3000.0, 4300.0), (1.0, 0.52, 0.015), 0.72),
-    ("hard_blue", 0.38, (7600.0, 12000.0), (8200.0, 14000.0), (0.015, 0.16, 1.0), 0.72),
-    ("hard_red", 0.06, (2500.0, 4200.0), (3200.0, 5200.0), (1.0, 0.025, 0.012), 0.58),
-    ("hard_magenta", 0.06, (3000.0, 5200.0), (4000.0, 6500.0), (1.0, 0.015, 0.48), 0.56),
-    ("hard_cyan", 0.06, (5200.0, 8200.0), (6500.0, 10000.0), (0.01, 0.88, 1.0), 0.56),
-    ("hard_green", 0.06, (3400.0, 6200.0), (4800.0, 7600.0), (0.025, 1.0, 0.10), 0.52),
+    ("neutral_daylight", 0.20, (4400.0, 6200.0), (5100.0, 7400.0), None, 0.0),
+    ("warm_indoor", 0.12, (2700.0, 3900.0), (5200.0, 7400.0), (1.0, 0.68, 0.20), 0.18),
+    ("cool_indoor", 0.12, (5900.0, 8200.0), (6800.0, 9600.0), (0.43, 0.59, 1.0), 0.18),
+    ("hard_yellow", 0.18, (2400.0, 3400.0), (3000.0, 4300.0), (1.0, 0.52, 0.015), 0.72),
+    ("hard_blue", 0.18, (7600.0, 12000.0), (8200.0, 14000.0), (0.015, 0.16, 1.0), 0.72),
+    ("hard_red", 0.05, (2500.0, 4200.0), (3200.0, 5200.0), (1.0, 0.025, 0.012), 0.58),
+    ("hard_magenta", 0.05, (3000.0, 5200.0), (4000.0, 6500.0), (1.0, 0.015, 0.48), 0.56),
+    ("hard_cyan", 0.05, (5200.0, 8200.0), (6500.0, 10000.0), (0.01, 0.88, 1.0), 0.56),
+    ("hard_green", 0.05, (3400.0, 6200.0), (4800.0, 7600.0), (0.025, 1.0, 0.10), 0.52),
 )
-DEFAULT_MIXED_LIGHTING_PROBABILITY = 0.15
+DEFAULT_MIXED_LIGHTING_PROBABILITY = 0.35
 MIXED_LIGHTING_PROBABILITY = DEFAULT_MIXED_LIGHTING_PROBABILITY
 MIXED_LIGHTING_PROFILES = (
     # Name, weight, key temperature range, accent RGB.
-    ("warm_key_blue_accent", 0.50, (3800.0, 4700.0), (0.30, 0.17, 1.0)),
+    ("warm_key_blue_accent", 0.35, (3800.0, 4700.0), (0.30, 0.17, 1.0)),
     ("cool_key_amber_accent", 0.20, (5600.0, 7200.0), (1.0, 0.35, 0.08)),
     ("neutral_key_magenta_accent", 0.15, (4500.0, 5500.0), (0.82, 0.09, 0.68)),
     ("warm_key_teal_accent", 0.15, (3200.0, 4300.0), (0.06, 0.66, 0.82)),
+    ("neutral_key_warm_accent", 0.15, (4600.0, 6200.0), (1.0, 0.53, 0.16)),
 )
 LIGHT_TARGET_JITTER_RANGE = (-0.35, 0.35)
 LIGHT_TEMPERATURE_KELVIN_RANGE = (2700.0, 7500.0)
@@ -318,61 +322,6 @@ POSE_SEGMENT_OUTLINE_BASE_WIDTH = 2
 # the rendered sticker detail.  Values are scaled from the 256px reference.
 POSE_POINT_BASE_RADIUS = 1
 POSE_POINT_OUTLINE_WIDTH = 1
-# Display-space RGB samples taken from the flat sticker centers in the six
-# predefined GAN sticker-set images on TheCubicle's product page. These are
-# visual references rather than manufacturer color specifications; the page
-# itself says the product images are intended to represent the shades.
-STICKER_COLOR_PALETTES = {
-    "full_bright": {
-        "White": (255, 255, 255),
-        "Yellow": (245, 238, 0),
-        "Red": (231, 32, 1),
-        "Orange": (242, 146, 0),
-        "Blue": (101, 177, 227),
-        "Green": (80, 227, 1),
-    },
-    "full_bright_sky_blue": {
-        "White": (255, 255, 255),
-        "Yellow": (245, 238, 0),
-        "Red": (231, 32, 1),
-        "Orange": (242, 146, 0),
-        "Blue": (0, 118, 205),
-        "Green": (80, 227, 1),
-    },
-    "half_bright": {
-        "White": (255, 255, 255),
-        "Yellow": (249, 240, 1),
-        "Red": (154, 0, 0),
-        "Orange": (242, 148, 0),
-        "Blue": (0, 62, 195),
-        "Green": (79, 226, 0),
-    },
-    "half_bright_sky_blue": {
-        "White": (255, 255, 255),
-        "Yellow": (249, 240, 1),
-        "Red": (154, 0, 0),
-        "Orange": (242, 148, 0),
-        "Blue": (1, 123, 208),
-        "Green": (79, 226, 0),
-    },
-    "factory_half_bright": {
-        "White": (255, 255, 255),
-        "Yellow": (245, 238, 0),
-        "Red": (154, 0, 0),
-        "Orange": (238, 83, 1),
-        "Blue": (0, 54, 128),
-        "Green": (80, 227, 1),
-    },
-    "classic": {
-        "White": (255, 255, 255),
-        "Yellow": (236, 203, 0),
-        "Red": (154, 0, 0),
-        "Orange": (203, 53, 0),
-        "Blue": (0, 61, 188),
-        "Green": (30, 133, 24),
-    },
-}
-STICKER_COLOR_PALETTE_SOURCE = "https://www.thecubicle.com/products/gan-3x3-ff-sticker-set"
 STICKER_ROUGHNESS_RANGE = (0.18, 0.38)
 STICKER_SPECULAR_RANGE = (0.45, 0.75)
 STICKER_COAT_WEIGHT_RANGE = (0.08, 0.24)
@@ -1835,9 +1784,13 @@ def add_colored_wall_wash(
 def randomize_light(background_randomization: dict[str, object] | None = None) -> dict[str, object]:
     """Sample a room-wide cast or combine a white key with colored accents."""
     clear_scene_lights()
+    setup = random.choices(
+        [name for name, _weight in LIGHTING_SETUP_WEIGHTS],
+        weights=[weight for _name, weight in LIGHTING_SETUP_WEIGHTS],
+        k=1,
+    )[0]
     accent_color = None
     if random.random() < MIXED_LIGHTING_PROBABILITY:
-        setup = "ceiling_lights"
         temperature_profile, _profile_weight, room_temperature_range, accent_color = random.choices(
             MIXED_LIGHTING_PROFILES,
             weights=[profile[1] for profile in MIXED_LIGHTING_PROFILES],
@@ -1847,11 +1800,6 @@ def randomize_light(background_randomization: dict[str, object] | None = None) -
         color_tint = None
         tint_amount = 0.0
     else:
-        setup = random.choices(
-            [name for name, _weight in LIGHTING_SETUP_WEIGHTS],
-            weights=[weight for _name, weight in LIGHTING_SETUP_WEIGHTS],
-            k=1,
-        )[0]
         (
             temperature_profile,
             _profile_weight,
@@ -1881,12 +1829,12 @@ def randomize_light(background_randomization: dict[str, object] | None = None) -
             downward_target = Vector((location.x, location.y, BACKGROUND_TABLE_Z))
             sources.append(add_light_source(
                 f"ceiling_{index + 1}", "AREA", location, downward_target,
-                random.uniform(260.0, 560.0), base_temperature + random.uniform(-180.0, 180.0),
+                random.uniform(260.0, 560.0), base_temperature + random.uniform(-450.0, 450.0),
                 size=random.uniform(1.8, 3.0), size_y=random.uniform(3.5, 5.5),
                 color_tint=color_tint, tint_amount=tint_amount,
             ))
-        world_ranges = ((0.12, 0.25), room_temperature_range)
-        exposure_range = (-0.20, 0.18)
+        world_ranges = ((0.08, 0.28), room_temperature_range)
+        exposure_range = (-0.55, 0.48)
 
     else:  # desk_lamp
         table_forward, table_right = camera_table_basis()
@@ -1901,7 +1849,7 @@ def randomize_light(background_randomization: dict[str, object] | None = None) -
         ))
         sources.append(add_light_source(
             "lamp", "AREA", location, lamp_target,
-            random.uniform(260.0, 580.0), base_temperature + random.uniform(-180.0, 180.0),
+            random.uniform(260.0, 580.0), base_temperature + random.uniform(-450.0, 450.0),
             size=random.uniform(1.2, 2.2), size_y=random.uniform(1.2, 2.2),
             color_tint=color_tint, tint_amount=tint_amount,
         ))
@@ -1909,12 +1857,12 @@ def randomize_light(background_randomization: dict[str, object] | None = None) -
             "room_fill", "AREA",
             Vector((random.uniform(-1.5, 1.5), random.uniform(-1.5, 1.5), random.uniform(4.5, 6.5))),
             Vector((0.0, 0.0, BACKGROUND_TABLE_Z)),
-            random.uniform(140.0, 280.0), base_temperature + random.uniform(-300.0, 300.0),
+            random.uniform(140.0, 280.0), base_temperature + random.uniform(-650.0, 650.0),
             size=random.uniform(5.0, 8.0), size_y=random.uniform(5.0, 8.0),
             color_tint=color_tint, tint_amount=tint_amount,
         ))
-        world_ranges = ((0.10, 0.22), room_temperature_range)
-        exposure_range = (-0.05, 0.28)
+        world_ranges = ((0.07, 0.25), room_temperature_range)
+        exposure_range = (-0.45, 0.60)
 
     window_metadata = None
     if window_temperature_range is not None and random.random() < SUNLIGHT_WINDOW_PROBABILITY:
@@ -1969,7 +1917,7 @@ def randomize_light(background_randomization: dict[str, object] | None = None) -
         fill_location.z = random.uniform(2.8, 4.6)
         sources.append(add_light_source(
             "colored_fill", "AREA", fill_location, target,
-            random.uniform(120.0, 205.0), 6500.0,
+            random.uniform(85.0, 270.0), 6500.0,
             size=random.uniform(2.5, 4.0), size_y=random.uniform(2.5, 4.0),
             color_override=accent_color,
         ))
@@ -1978,7 +1926,7 @@ def randomize_light(background_randomization: dict[str, object] | None = None) -
         if wall_wash is not None:
             sources.append(wall_wash)
             conditions.append("colored_wall_wash")
-        world_ranges = ((0.10, 0.18), (4500.0, 5600.0))
+        world_ranges = ((0.07, 0.22), (4300.0, 6200.0))
 
     laptop_source, laptop_glow_metadata = add_laptop_screen_glow(
         background_randomization,
@@ -2029,14 +1977,6 @@ def set_principled_input(material: bpy.types.Material, input_name: str, value: o
     bsdf = material.node_tree.nodes.get("Principled BSDF") if material.use_nodes else None
     if bsdf is not None and input_name in bsdf.inputs:
         bsdf.inputs[input_name].default_value = value
-
-
-def srgb_channel_to_linear(channel: int) -> float:
-    """Convert an 8-bit sRGB channel to Blender's linear color value."""
-    normalized = channel / 255.0
-    if normalized <= 0.04045:
-        return normalized / 12.92
-    return ((normalized + 0.055) / 1.055) ** 2.4
 
 
 def randomize_sticker_imperfections(material: bpy.types.Material) -> dict[str, object] | None:
@@ -2122,12 +2062,8 @@ def randomize_sticker_imperfections(material: bpy.types.Material) -> dict[str, o
 
 
 def randomize_sticker_material_gloss() -> dict[str, object]:
-    """Randomize sticker shades from one coherent product-page palette and gloss."""
-    palette_name, palette = random.choice(tuple(STICKER_COLOR_PALETTES.items()))
-    material_settings: dict[str, object] = {
-        "palette": palette_name,
-        "palette_source": STICKER_COLOR_PALETTE_SOURCE,
-    }
+    """Apply one color per sticker class alongside independently sampled gloss."""
+    palette, material_settings = sample_sticker_palette(random.Random(random.getrandbits(64)))
     for name in STICKER_COLOR_MATERIAL_NAMES:
         material = bpy.data.materials.get(name)
         if material is None:
@@ -10661,7 +10597,7 @@ def cli_args() -> argparse.Namespace:
         "--mixed-lighting-probability",
         type=float,
         default=DEFAULT_MIXED_LIGHTING_PROBABILITY,
-        help="Chance of combining a white key with colored fill and background lights (default: 0.15).",
+        help=f"Chance of combining a white key with colored fill and background lights (default: {DEFAULT_MIXED_LIGHTING_PROBABILITY:g}).",
     )
     parser.add_argument(
         "--enable-mid-turns",

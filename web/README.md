@@ -25,6 +25,27 @@ and range adjustments. Upload a new file or clear the source to reset it.
 Camera access requires browser permission and HTTPS or localhost. Hold space
 for 0.3 seconds and release to start a solve; any newly pressed key stops it.
 
+## Detector Lab
+
+Open `/detector-lab/` on the same localhost server and load a local video.
+The separate viewer uses the main app's detector manifest, inference worker,
+video decoder, and sequential ROI tracking. It plays a silent preview and runs
+detection in the background so you can scrub while analysis progresses.
+Pinch on a trackpad or use the **Zoom** slider. Scroll in either direction
+over the zoomed video or drag to pan, and select **Fit** to reset. Markers
+stay the same on-screen size. Hover a landmark to see the model scores for all three
+landmark classes and the separate keypoint-presence score.
+
+Switch between **Web app NMS**, **Grouped stickers**, and **Raw stickers** on
+the displayed frame. A sticker must pass the same 0.90 pose object/class
+score gate and separate keypoint-presence floor to appear. In grouped mode,
+nearby proposals below 0.90 can still contribute evidence if their boxes and
+keypoints match an admitted sticker and they meet the presence floor.
+Grouping takes the peak score per color across those proposals. The inspector
+reports these scores and their normalized weights. The weights are relative evidence, not calibrated
+probabilities. Landmark suppression and ROI tracking use the main app's
+baseline detections in every mode.
+
 ## Export a solve video
 
 After a full reconstruction of an uploaded video, choose **Export video**.

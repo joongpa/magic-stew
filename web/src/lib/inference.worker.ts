@@ -1,9 +1,11 @@
 import { paddedPixels, posePixels, resizeLinear } from "./preprocess";
 import type * as Ort from "onnxruntime-web";
 import { wasmThreadCount } from "./runtime-config";
+import { groupStickerProposals } from "./sticker-groups";
 let ort: typeof import("onnxruntime-web");
 import {
   decode,
+  decodePose,
   decodeCube,
   letterbox,
   rgbaToChw,
@@ -334,6 +336,8 @@ scope.onmessage = async ({ data }) => {
       ? roiTransform(width, height, pose.variant.size, roi)
       : letterbox(width, height, pose.variant.size, false);
     let detections: FrameResult["detections"] = [];
+    let stickerProposals: FrameResult["stickerProposals"];
+    let stickerGroups: FrameResult["stickerGroups"];
     let poseMs: number | null = null;
     let trackingLost = false;
     if (roi) {
@@ -346,13 +350,15 @@ scope.onmessage = async ({ data }) => {
       poseMs = output.ms;
       profile.pose = output.profile;
       let postStart = performance.now();
-      detections = decode(
+      const decoded = decodePose(
         output.data,
         output.dims,
         transform,
         manifest,
         settings,
+        data.inspectPose,
       );
+      ({ detections, stickerProposals } = decoded);
       profile.poseDecodeMs = performance.now() - postStart;
       postStart = performance.now();
       // Renderer tracking has its own presence filter, separate from display filtering.
@@ -374,6 +380,9 @@ scope.onmessage = async ({ data }) => {
       );
       profile.roiUpdateMs = performance.now() - postStart;
       trackingLost = tracker.roi === null;
+      if (stickerProposals && decoded.stickerEvidence) {
+        stickerGroups = groupStickerProposals(stickerProposals, decoded.stickerEvidence);
+      }
     }
     const totalMs = performance.now() - start;
     profile.nonInferenceMs = totalMs - (bboxMs ?? 0) - (poseMs ?? 0);
@@ -404,6 +413,7 @@ scope.onmessage = async ({ data }) => {
         inputCrop,
         detectorHashes:{pose:pose.identity.sha256,bbox:bbox.identity.sha256},
         detections,
+        ...(stickerProposals && { stickerProposals, stickerGroups }),
         transform,
         cube,
         roi,

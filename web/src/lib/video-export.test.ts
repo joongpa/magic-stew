@@ -6,6 +6,9 @@ import type {FrameResult} from './detector';
 import {ExportCubeAnimation,withExportView} from './video-export-motion';
 import {buildColorTimeline,stateAtFrame} from './cube-colors';
 import {makeCubePose,poseSurfaces,axisAngle,multiply} from './cube-motion';
+import {formatExportMoves,withEditedExportMoves} from './video-export-moves';
+import type {ExportClip} from './video-export-scene';
+import {turnEvents} from './tps';
 
 const intersects=(a:Rect,b:Rect)=>a.x<b.x+b.width&&a.x+a.width>b.x&&a.y<b.y+b.height&&a.y+a.height>b.y;
 test('both export formats reserve disjoint footage and analysis areas',()=>{
@@ -91,4 +94,29 @@ test('export carries the viewer orientation through the whole mesh without recol
   assert.equal(viewed.state,state);
   assert.equal(viewed.angles,pose.angles);
   assert.deepEqual(viewed.rotation,multiply(view,pose.rotation));
+});
+test('temporary export edits replay timed turns from the original scramble',()=>{
+  const scramble='R U',steps=[{frame_index:30,geometry_option_index:null,state_moves:["U'"]},
+    {frame_index:45,geometry_option_index:null,state_moves:["R'"]}];
+  const originalColors=buildColorTimeline(scramble,steps);
+  const timeline=[15,30,45].map(frame=>({frame,pose:makeCubePose(
+    {axis:0,params:[.2,.3,frame/100],angles:[0,0,15]},stateAtFrame(originalColors,frame,true)!)!}));
+  const clip:ExportClip={file:new File([],'solve.mp4'),name:'Solve',rows:[],timeline,steps,fps:30,duration:2,view:[0,0,0,1]};
+  assert.equal(withEditedExportMoves(clip,scramble,formatExportMoves(steps,30),2),clip);
+  assert.throws(()=>withEditedExportMoves(clip,scramble,'1 Q',2),/Line 1.*unknown cube move/);
+  assert.throws(()=>withEditedExportMoves(clip,scramble,'2 R',2),/Line 1.*timestamp/);
+
+  const edited=withEditedExportMoves(clip,scramble,".3 F\n1.2 U′\n1.2 R'",2);
+  assert.deepEqual(turnEvents(edited.steps,30),[{timestamp:.3,move:'F'},{timestamp:1.2,move:"U'"},{timestamp:1.2,move:"R'"}]);
+  assert.deepEqual(edited.timeline.map(row=>row.frame),[8,9,15,30,36,45]);
+  assert.deepEqual(edited.timeline.find(row=>row.frame===30)?.pose.rotation,timeline[1].pose.rotation);
+  assert.deepEqual(edited.timeline[0].pose.state.moves,['R','U']);
+  const animation=new ExportCubeAnimation(edited.timeline,30);
+  const expected=stateAtFrame(buildColorTimeline(scramble,[{frame_index:9,state_moves:['F',"U'","R'"]}]),45,true)!;
+  assert.deepEqual(animation.sample(2)?.state.stickers,expected.stickers);
+  assert.deepEqual(clip.timeline.at(-1)?.pose.state.moves,['R','U',"U'","R'"]);
+
+  const removed=withEditedExportMoves(clip,scramble,'',2);
+  assert.deepEqual(turnEvents(removed.steps,30),[]);
+  assert.deepEqual(removed.timeline.at(-1)?.pose.state.moves,['R','U']);
 });

@@ -50,6 +50,7 @@
   import {cropPixels} from './lib/source-crop';
   import type {SourceCrop, PixelCrop} from './lib/source-crop';
   import VideoExport from './lib/VideoExport.svelte';
+  import type {ExportMoveReplay} from './lib/video-export-moves';
   import type {Quaternion} from './lib/cube-motion';
 
   const workspaceBase=new URL(import.meta.env.BASE_URL,location.origin).pathname;
@@ -193,6 +194,7 @@
   let trimming = $state(false), solveStart = $state(0), solveEnd = $state(0);
   let uploadedFile = $state.raw<File>();
   let exportOpen = $state(false);
+  let editedExportMoves=$state.raw<ExportMoveReplay>();
   let projectedView=$state.raw<Quaternion>([0,0,0,1]);
   let sourceCrop = $state<SourceCrop>();
   let cropLocked = $state(false), cropLoading = $state(false);
@@ -243,7 +245,9 @@
     fps:sourceFps,solved:cubeSolved,steps:searchResult?.steps??[],
     turningStartFrame:moveSearch?.config.turning_start_frame,
   }):[]);
-  const coloredProjection=$derived(projectedCubeAtFrame(projectedTimeline,
+  const displayedTimeline=$derived(editedExportMoves?.timeline??projectedTimeline);
+  const displayedSteps=$derived(editedExportMoves?.steps??searchResult?.steps??[]);
+  const coloredProjection=$derived(projectedCubeAtFrame(displayedTimeline,
     result?.fittedPose?.sourceFrame??Math.round(presentedTimestamp*sourceFps)));
   let frameTiming = $state<{
     acquireMs: number;
@@ -370,6 +374,7 @@
       (!needsPose() ? videoResults.get(currentCacheKey(true), timestamp, tolerance) : undefined);
   }
   function startMoveSearch() {
+    closeVideoExport();
     moveSearch?.dispose(); moveSearch = undefined; searchResult = undefined; searchError = "";
     if (timerCamera || activeTab === 'timer' || !searchEnabled || sourceKind === "none") return;
     if (!initialScramble.trim()) { searchError = "Enter the initial scramble to start move search."; return; }
@@ -563,6 +568,7 @@
   }
   async function editSolveRange() {
     if (!reconstructionComplete) return;
+    closeVideoExport();
     running = false; cancelScheduled(); await waitForPipelineIdle();
     moveSearch?.dispose(); moveSearch = undefined; searchResult = undefined; searchError = "";
     trimming = true; videoInputComplete = false; await previewTrim(solveStart);
@@ -845,8 +851,12 @@
     }
   }
 
+  function closeVideoExport() {
+    exportOpen=false;editedExportMoves=undefined;
+  }
+
   function stopSource() {
-    exportOpen=false;projectedView=[0,0,0,1];
+    closeVideoExport();projectedView=[0,0,0,1];
     closeCrop(); uploadedFile = undefined; sourceCrop = undefined; cropLocked = false; cropLoading = false;
     timerCaptureGate.clear();timerCapturePhase='idle';
     timerReplayStore.closeInput();
@@ -1562,7 +1572,7 @@
         {/if}
         {#if sourceKind === "video" && reconstructionComplete && !trimming}
           <ProjectedCube pose={coloredProjection} sourceTimestamp={presentedTimestamp} timestamp={timecode(presentedTimestamp)} solved={cubeSolved}
-            timeline={projectedTimeline} steps={searchResult?.steps??[]} {sourceFps} playbackSpeed={running?playbackSpeed:1}
+            timeline={displayedTimeline} steps={displayedSteps} {sourceFps} playbackSpeed={running?playbackSpeed:1}
             onviewchange={view=>projectedView=view}
             sourceFrame={result?.fittedPose?.sourceFrame??Math.round(presentedTimestamp*sourceFps)} />
         {/if}
@@ -1586,7 +1596,7 @@
               <button class="small" onclick={editSolveRange}>Adjust range</button>
               <button class="small" disabled={!cubeSolved || !uploadedFile || !projectedTimeline.length}
                 title={cubeSolved?'Export footage and reconstruction as a video':'Finish a full reconstruction to export a video'}
-                onclick={()=>{running=false;cancelScheduled();exportOpen=!exportOpen;}}>Export video</button>
+                onclick={()=>{running=false;cancelScheduled();if(exportOpen)closeVideoExport();else exportOpen=true;}}>Export video</button>
             {/if}
             <button class="small subtle" onclick={stopSource} disabled={timerBusy}>{timerCamera ? 'Disconnect camera' : 'Clear'}</button>
           </div>
@@ -1642,13 +1652,13 @@
             <button class="small" onclick={loadModel}>Reload detector</button>
           </div>{/if}
       </section>
-      {#if exportOpen && uploadedFile && sourceKind==='video' && cubeSolved && projectedTimeline.length && !trimming}
+      {#if exportOpen && uploadedFile && sourceKind==='video' && cubeSolved && colorTimeline && projectedTimeline.length && !trimming}
         <VideoExport clip={{file:uploadedFile,name:sourceName,rows:reviewRows,timeline:projectedTimeline,
           steps:searchResult?.steps??[],fps:sourceFps,duration,view:projectedView}}
-          previewTime={presentedTimestamp} onclose={()=>exportOpen=false} />
+          scramble={colorTimeline.initialMoves.join(' ')} previewTime={presentedTimestamp} onclose={closeVideoExport} bind:edited={editedExportMoves} />
       {/if}
       {#if activeTab === 'detector' && sourceKind === 'video' && reconstructionComplete && !trimming}
-        <TpsGraph steps={searchResult?.steps??[]} fps={sourceFps} start={solveStart} end={solveEnd}
+        <TpsGraph steps={displayedSteps} fps={sourceFps} start={solveStart} end={solveEnd}
           cursor={presentedTimestamp} complete={cubeSolved} onseek={timestamp=>{void requestReview(timestamp);}} />
       {/if}
 

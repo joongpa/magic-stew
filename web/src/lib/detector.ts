@@ -1,5 +1,6 @@
 import { roundEven } from "./preprocess";
 import type { FittedPose } from "./pose-types";
+import type { StickerGroup } from "./sticker-groups";
 /** The raw pose object score and keypoint-presence channel remain separate. */
 export interface ModelVariant {
   size: number;
@@ -73,6 +74,10 @@ export interface Detection {
   localX?: number;
   localY?: number;
   box: Box;
+  landmarkScores?: number[];
+}
+export interface StickerProposal extends Detection {
+  colorScores: number[];
 }
 export interface StageTimings {
   preprocessing?: "cpu" | "gpu";
@@ -108,6 +113,8 @@ export interface FrameResult {
     camera?:{captureFps:number;queuedFrames:number;bufferedFits:number;sourceAgeMs:number;skippedFrames:number;browserSkippedFrames:number;copyMs?:number;deliveryMs?:number};
   };
   detections: Detection[];
+  stickerProposals?: StickerProposal[];
+  stickerGroups?: StickerGroup[];
   transform: Transform;
   inferenceMs: number;
   bboxMs: number | null;
@@ -138,6 +145,7 @@ export type WorkerRequest =
       resetTracking: boolean;
       /** Preserve the existing canvas alpha conversion for still images. */
       preserveAlpha?: boolean;
+      inspectPose?: boolean;
     };
 export type WorkerResponse =
   | { type: "progress"; fraction: number; stage: string }
@@ -239,6 +247,17 @@ export function decode(
   manifest: ModelManifest,
   settings: Settings,
 ): Detection[] {
+  return decodePose(data, dims, transform, manifest, settings).detections;
+}
+
+export function decodePose(
+  data: Float32Array,
+  dims: readonly number[],
+  transform: Transform,
+  manifest: ModelManifest,
+  settings: Settings,
+  inspectPose = false,
+): { detections: Detection[]; stickerProposals?: StickerProposal[]; stickerEvidence?: StickerProposal[] } {
   const classCount = manifest.classes.length;
   if (
     dims.length !== 3 ||
@@ -249,7 +268,10 @@ export function decode(
     throw new Error(`Unexpected pose output shape: ${dims.join(" × ")}`);
   }
   const count = dims[2];
-  const candidates: Detection[] = [];
+  const detectionFloor = Math.min(...settings.thresholds);
+  const candidates: (Detection & { colorScores?: number[] })[] = [];
+  const stickerEvidence: StickerProposal[] = [];
+  const stickerPresenceFloor = Math.max(manifest.stickerPresenceThreshold, settings.presenceThreshold);
   const at = (channel: number, i: number) => data[channel * count + i];
   for (let i = 0; i < count; i++) {
     let classId = 0;
@@ -257,8 +279,9 @@ export function decode(
       if (at(4 + c, i) > at(4 + classId, i)) classId = c;
     }
     const score = at(4 + classId, i);
-    if (!Number.isFinite(score) || score <= Math.min(...settings.thresholds))
-      continue;
+    if (!Number.isFinite(score)) continue;
+    const sticker = inspectPose && classId >= 3 && score > 0;
+    if (score <= detectionFloor && !sticker) continue;
     const cx = at(0, i),
       cy = at(1, i),
       w = at(2, i),
@@ -267,7 +290,7 @@ export function decode(
       y = at(5 + classCount, i);
     const presence = at(6 + classCount, i);
     if (![cx, cy, w, h].every(Number.isFinite) || w <= 0 || h <= 0) continue;
-    candidates.push({
+    const candidate: (typeof candidates)[number] = {
       classId,
       score,
       presence,
@@ -279,10 +302,22 @@ export function decode(
         Math.fround(cx + Math.fround(w / 2)),
         Math.fround(cy + Math.fround(h / 2)),
       ],
-    });
+    };
+    if (sticker && Number.isFinite(x) && Number.isFinite(y) &&
+        Number.isFinite(presence) && presence >= stickerPresenceFloor) {
+      const colorScores = Array.from({ length: classCount - 3 }, (_, c) => at(4 + 3 + c, i));
+      if (colorScores.every(Number.isFinite)) {
+        if (score < settings.thresholds[classId]) stickerEvidence.push({ ...candidate, colorScores });
+        else candidate.colorScores = colorScores;
+      }
+    }
+    if (inspectPose && classId < 3 && score >= settings.thresholds[classId]) {
+      candidate.landmarkScores = [at(4, i), at(5, i), at(6, i)];
+    }
+    if (score > detectionFloor) candidates.push(candidate);
   }
   candidates.sort((a, b) => b.score - a.score);
-  const kept: Detection[] = [];
+  const kept: typeof candidates = [];
   for (const candidate of candidates) {
     if (
       kept.some(
@@ -335,34 +370,33 @@ export function decode(
           ),
         )
       : localY(y);
-  return kept
-    .filter(
-      (d) =>
-        d.score >= settings.thresholds[d.classId] &&
-        Number.isFinite(d.x) &&
-        Number.isFinite(d.y) &&
-        Number.isFinite(d.presence) &&
-        d.presence >=
-          (d.classId >= 3
-            ? Math.max(
-                manifest.stickerPresenceThreshold,
-                settings.presenceThreshold,
-              )
-            : settings.presenceThreshold),
-    )
-    .map((d) => ({
-      ...d,
-      localX: pointX(d.x),
-      localY: pointY(d.y),
-      x: Math.fround(pointX(d.x) + t.cropX),
-      y: Math.fround(pointY(d.y) + t.cropY),
-      box: [
-        Math.fround(pointX(d.box[0]) + t.cropX),
-        Math.fround(pointY(d.box[1]) + t.cropY),
-        Math.fround(pointX(d.box[2]) + t.cropX),
-        Math.fround(pointY(d.box[3]) + t.cropY),
-      ] as Box,
-    }));
+  const eligible = (d: Detection) =>
+    d.score >= settings.thresholds[d.classId] &&
+    Number.isFinite(d.x) &&
+    Number.isFinite(d.y) &&
+    Number.isFinite(d.presence) &&
+    d.presence >= (d.classId >= 3
+      ? stickerPresenceFloor
+      : settings.presenceThreshold);
+  const toSource = <T extends Detection>(d: T): T => ({
+    ...d,
+    localX: pointX(d.x),
+    localY: pointY(d.y),
+    x: Math.fround(pointX(d.x) + t.cropX),
+    y: Math.fround(pointY(d.y) + t.cropY),
+    box: [
+      Math.fround(pointX(d.box[0]) + t.cropX),
+      Math.fround(pointY(d.box[1]) + t.cropY),
+      Math.fround(pointX(d.box[2]) + t.cropX),
+      Math.fround(pointY(d.box[3]) + t.cropY),
+    ] as Box,
+  });
+  const detections = kept.filter(eligible).map(toSource);
+  if (!inspectPose) return { detections };
+  const stickerProposals = candidates
+    .filter((d): d is StickerProposal => d.colorScores !== undefined && eligible(d))
+    .map(toSource);
+  return { detections, stickerProposals, stickerEvidence: stickerEvidence.map(toSource) };
 }
 
 /** Full-frame cube acquisition: take the highest-scoring cube above its own threshold.
