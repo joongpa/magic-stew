@@ -63,6 +63,25 @@ YOLO_POSE_MODEL_FAMILIES = {
 }
 
 
+def parse_batch(value: str) -> int | float:
+    """Accept a fixed batch, -1 for Ultralytics' default auto mode, or a fraction."""
+    try:
+        batch = float(value)
+    except ValueError as error:
+        raise argparse.ArgumentTypeError(
+            "Batch must be -1, a positive integer, or a fraction between 0 and 1."
+        ) from error
+    if batch == -1:
+        return -1
+    if 0 < batch < 1:
+        return batch
+    if batch >= 1 and batch.is_integer():
+        return int(batch)
+    raise argparse.ArgumentTypeError(
+        "Batch must be -1, a positive integer, or a fraction between 0 and 1."
+    )
+
+
 def parse_class_names(value: str) -> list[str]:
     names = [name.strip() for name in value.split(",")]
     if not names or any(not name for name in names) or len(set(names)) != len(names):
@@ -247,7 +266,12 @@ def train(data_yaml: Path, runs_dir: Path, args: argparse.Namespace) -> Path:
     except ImportError as error:
         raise RuntimeError("YOLO training requires: python -m pip install ultralytics") from error
 
-    model_name = args.model or YOLO_POSE_MODEL_FAMILIES[args.model_family][args.model_size]
+    if args.resume is not None:
+        if not args.resume.is_file():
+            raise FileNotFoundError(f"Resume checkpoint not found: {args.resume}")
+        model_name = str(args.resume)
+    else:
+        model_name = args.model or YOLO_POSE_MODEL_FAMILIES[args.model_family][args.model_size]
     print(f"YOLO pose model: {model_name}")
     model = YOLO(model_name)
     model.train(
@@ -261,6 +285,7 @@ def train(data_yaml: Path, runs_dir: Path, args: argparse.Namespace) -> Path:
         patience=args.patience,
         workers=args.workers,
         cache=args.cache,
+        resume=args.resume is not None,
         mosaic=0.0,
         mixup=0.0,
         copy_paste=0.0,
@@ -313,9 +338,20 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Explicit YOLO pose checkpoint override, such as a custom .pt file.",
     )
+    parser.add_argument(
+        "--resume",
+        type=Path,
+        default=None,
+        help="Resume an interrupted run from its weights/last.pt checkpoint.",
+    )
     parser.add_argument("--epochs", type=int, default=100)
     parser.add_argument("--imgsz", "--resolution", type=int, default=288)
-    parser.add_argument("--batch", type=int, default=-1, help="Batch size; -1 lets Ultralytics auto-select.")
+    parser.add_argument(
+        "--batch",
+        type=parse_batch,
+        default=-1,
+        help="Batch size; -1 targets about 60%% GPU memory, or use a fraction such as 0.70.",
+    )
     parser.add_argument("--device", default=None, help="Training device, e.g. 0, cpu, or mps.")
     parser.add_argument("--workers", type=int, default=8)
     parser.add_argument("--patience", type=int, default=25)
@@ -332,8 +368,8 @@ def main() -> None:
         parser.error("--imgsz must be positive")
     if args.epochs <= 0 or args.workers < 0 or args.patience < 0:
         parser.error("--epochs must be positive; --workers and --patience must be nonnegative")
-    if args.batch == 0 or args.batch < -1:
-        parser.error("--batch must be -1 or a positive integer")
+    if args.batch <= 0 and args.batch != -1:
+        parser.error("--batch must be -1, a positive integer, or a fraction between 0 and 1")
 
     source_dirs = [
         path

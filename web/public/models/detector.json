@@ -3,8 +3,8 @@
   "viewSize": 256,
   "name": "Cube acquisition + independent pose tracking",
   "defaultSize": 256,
-  "source": "runs/pose/runs/26m-pose/weights/best.pt",
-  "sourceSha256": "304fa78e178b548fd35c1ab0d60ce3c621d0cf6e91439baae29f1d31c0c11dfc",
+  "source": "experiment-records/runs/pose/yolo26m-50k/weights/best.pt",
+  "sourceSha256": "6b72a650de294a435b0193b456b0d6d9c6a191a67d110f3687f7da460f55ffbf",
   "classes": [
     "corner",
     "corner-edge",
@@ -27,7 +27,7 @@
     {
       "size": 256,
       "file": "cube-pose-256.onnx",
-      "bytes": 85012985,
+      "bytes": 85013015,
       "inputName": "images",
       "outputName": "output0",
       "outputShape": [1, 16, 1344]

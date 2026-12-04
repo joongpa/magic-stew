@@ -1,5 +1,5 @@
 {
-  "version": "4ba845aaf7083ff8744b",
+  "version": "f9a7e12480566a35332c",
   "assets": [
     {
       "path": "assets/big-puzzle-orientation-KJL4OFV2-ZweInijD.js",
@@ -231,8 +231,8 @@
     },
     {
       "path": "index.html",
-      "revision": "94f3e5d392729fd12d28cf48687ff5121a1b817335f440cd0bedc8b295e5caa5",
-      "integrity": "sha256-lPPl05Jyn9EtKM9IaH/1EhobgXM19EDNC+3IspXlyqU=",
+      "revision": "30bcdd4c0fa51e5054a38b3ced1684a6dfa7dae1be27ca8eb287f14a78f5d970",
+      "integrity": "sha256-MLzdTA+lHlBUo4s87RaEpt+n2uG+J8qOsofxSnj12XA=",
       "precache": true
     },
     {
@@ -248,15 +248,15 @@
       "precache": false
     },
     {
-      "path": "models/cube-pose-256.1a86b6967d443136.onnx",
-      "revision": "1a86b6967d44313662a8d4dc784fd638634f0949c724dc9fdc4830cff06d91aa",
-      "integrity": "sha256-Goa2ln1EMTZiqNTceE/WOGNPCUnHJNyf3Egwz/Btkao=",
+      "path": "models/cube-pose-256.98f290d60302d185.onnx",
+      "revision": "98f290d60302d1855a38297072f2220569c73da6647f1b0b6540470a44e3a60b",
+      "integrity": "sha256-mPKQ1gMC0YVaOClwcvIiBWnHPaZkfxsLZUBHCkTjpgs=",
       "precache": false
     },
     {
       "path": "models/detector.json",
-      "revision": "c6721115f84459ce9f13f40ac2a0618e6b54c13713044cf1ebae57c2e9db4918",
-      "integrity": "sha256-xnIRFfhEWc6fE/QKwqBhjmtUwTcTBEzx665XwunbSRg=",
+      "revision": "6a0ea9d0f99c072b5a176fcec300120fa71193865674ad257db4db6d2f322b1b",
+      "integrity": "sha256-ag6p0PmcBytaF2/OwwASD6cRk4ZWdK0lfbTbbS8yKxs=",
       "precache": true
     },
     {
