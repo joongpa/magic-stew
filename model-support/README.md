@@ -64,6 +64,77 @@ strong color casts, and mixed keys and fills. Mixed lighting defaults to 35%
 and can be adjusted with `--mixed-lighting-probability`. Exposure, ambient
 strength, and the relative color temperature of nearby lights also vary.
 
+## Label real solve footage
+
+Start the web dev server from the repository root:
+
+```sh
+npm --prefix web run dev
+```
+
+Open [the pose labeler](http://127.0.0.1:5173/pose-labeler/) in Chrome or Brave.
+Use the port Vite prints if it selects a different one.
+
+1. Choose **Add videos** and load the batch. In **Trim**, play or scrub each
+   clip and press `[` and `]` to mark the start and end of the solve. The
+   end time is exclusive. The original files are kept intact.
+2. Set the **Batch sample rate** (10 fps by default), choose a video, and
+   click **Run first pass**. **Rerun first pass** refreshes untouched model
+   drafts in that video and preserves reviewed or manually corrected
+   frames. At the start of each trim, the cube bounding-box detector
+   acquires the cube. Pose detections then update the ROI for the next frame,
+   and the bounding-box detector runs again if tracking is lost. Tracking
+   follows the production video cadence of up to 30 fps. The review queue
+   saves drafts at the selected sample rate. **Sample without model** creates
+   the review queue for manual labeling. **Run first pass** also refreshes
+   untouched drafts from the earlier per-frame detection workflow. The
+   sidebar shows whether inference runs on WebGPU or the CPU.
+3. In **Review**, use the arrow keys or `A` / `D` to step across clips,
+   and hold Shift to jump 10 samples. Use `Q` / `E` to cycle through
+   objects, `1`–`9` to choose or change a class, and `V` to toggle visible
+   or occluded. Click to add a point. Drag to move it with its box. Use
+   Shift-drag to draw a new box or move an existing point on its own. Press
+   `B` to show pose boxes and drag a selected box's corners to resize it.
+   If the blue box or tracked ROI is on the wrong object, press `R`.
+   The tool masks that region for the cube detector and regenerates this
+   frame's pose draft from the newly acquired crop using the original
+   pixels. Repeat to rule out more boxes, use Shift+R to return to the
+   tracked draft, or use undo to restore the previous box and annotations.
+   To choose the region directly, press `M` and drag around the cube.
+   Releasing runs pose inference on the square crop. Press Esc to cancel
+   before releasing, or undo to restore the previous draft afterward.
+4. Press Enter to approve and advance, or `S` to skip. Use Shift+Enter only
+   when an empty frame should be a negative training example. Edits to an
+   approved frame reopen it for review. The page includes the full shortcut
+   list.
+5. Choose **Export reviewed**. Select a parent folder if prompted. The
+   export is saved as a new folder or downloaded as a ZIP, with square PNG
+   crops in `images/`, matching nine-class
+   YOLO pose labels in `pose/`, and a `manifest.json` with the source clip,
+   timestamp, and crop for every image. Press `C` during review to inspect
+   the export crop.
+
+Videos, trim settings, and annotations are saved in browser storage. Return
+to the same browser profile and localhost URL to resume. Changing the trim
+or sample rate requires another sampling pass. Edits carry over for
+timestamps in the new review queue, and export includes only approvals in
+that queue. The first pass uses the production pose object/class score gates
+(0.25 / 0.40 / 0.25 for landmarks and 0.90 for stickers), keypoint-presence
+gates, and the separate cube bounding-box detector for ROI acquisition. A
+missed acquisition leaves the frame available for manual annotation.
+**Try lower scores** retries the current empty frame. **Retry empty drafts**
+applies the same thresholds to empty drafts already processed by the model,
+preserving edited, approved, and skipped frames. Sampled frames marked
+**Awaiting first pass** use **Run first pass** or **Detect this frame**. The retry lowers the separate cube box threshold to
+0.10 and the pose object/class thresholds to 0.15 / 0.25 / 0.15 for landmarks
+and 0.60 for stickers. Keypoint-presence gates are unchanged. Review these
+drafts for false positives.
+
+The export can be passed to the trainer as another `--source-dir`. Use the
+source clip IDs in the manifest when holding out validation footage. The
+trainer's default split works per image, so it can place neighboring frames
+from a solve in both splits.
+
 ## Train or prepare only
 
 ```sh

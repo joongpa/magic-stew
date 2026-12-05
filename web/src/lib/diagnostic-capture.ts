@@ -1,8 +1,8 @@
 import type { DetectionRecording } from './detection-recording';
 import type { MoveSearchResult } from './move-search-types';
-import { RECONSTRUCTION_TIMEOUT_MS } from './move-search-types';
 
 type Capture = ReturnType<DetectionRecording['toJSON']>;
+const LEGACY_RECONSTRUCTION_TIMEOUT_MS = 30_000;
 
 export function searchSummary(result: MoveSearchResult | undefined) {
   if (!result) return;
@@ -10,6 +10,7 @@ export function searchSummary(result: MoveSearchResult | undefined) {
     status: result.status,
     pipelineVersion: result.pipelineVersion,
     solved_frame_index: result.solved_frame_index,
+    color_progress: result.color_progress,
     steps: result.steps.map(step => ({
       frame_index: step.frame_index,
       geometry_option_index: step.geometry_option_index,
@@ -25,12 +26,16 @@ export function searchSummary(result: MoveSearchResult | undefined) {
  * forward search and reproducing the last candidate at a timeout. Never export
  * fitted banks, render meshes, candidate states, or search frontiers. */
 export function compactDetectionCapture(capture: Capture) {
+  const timeouts = new Set(capture.runs.map(run => {
+    const timeout = run.metadata?.reconstructionTimeoutMs;
+    return timeout === undefined ? LEGACY_RECONSTRUCTION_TIMEOUT_MS : timeout;
+  }));
   return {
     version: capture.version,
     format: 'replay-inputs',
     revision: capture.revision,
     startedAt: capture.startedAt,
-    reconstructionTimeoutMs: RECONSTRUCTION_TIMEOUT_MS,
+    reconstructionTimeoutMs: timeouts.size === 1 ? timeouts.values().next().value : undefined,
     confidenceFields: capture.confidenceFields,
     sources: capture.sources,
     frames: capture.frames.map(row => {

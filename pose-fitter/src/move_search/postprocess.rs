@@ -469,6 +469,7 @@ pub(super) fn clean(
     let mut deltas = vec![];
     let mut geometry_changes = 0;
     for (frame, names) in replay_moves.iter().enumerate() {
+        let before = state.clone();
         for name in names {
             state = apply(t, &state, name)?;
         }
@@ -525,7 +526,8 @@ pub(super) fn clean(
         }
         if c.diagnostics {
             if let Some(g) = geometry {
-                let (error, correct, confused, forbidden) = frontier::color(t, g, &state, &colors);
+                let (error, correct, confused, forbidden) =
+                    frontier::transition_color(t, g, &before, &state, &colors);
                 if error.is_finite() {
                     step.insert("color_error".into(), error.into());
                     step.insert("state_score".into(), (0.5 * g.score + 0.5 * error).into());

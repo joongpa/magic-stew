@@ -306,7 +306,11 @@ main { padding-top: 28px; }
 .stage.video-view { min-height: 240px; height: min(50vh, 500px); }
 
 .stage.video-view canvas,
-.stage.video-view video { max-height: 100%; }
+.stage.video-view video {
+  width: 100%;
+  height: 100%;
+  max-height: 100%;
+}
 
 .reconstruction-pair.with-projection { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
 
@@ -702,6 +706,8 @@ button {
   inset: 0;
   z-index: 1;
   display: flex;
+  flex-wrap: wrap;
+  align-content: center;
   align-items: center;
   justify-content: center;
   gap: 10px;
@@ -713,6 +719,47 @@ button {
 }
 
 .buffering-overlay .spinner { width: 22px; height: 22px; border-width: 2px; }
+
+.video-preview-loading {
+  display: grid;
+  gap: 10px;
+  width: min(100%, 300px);
+  padding: 15px 18px;
+  border: 1px solid #39482f;
+  border-radius: 10px;
+  background: #172015;
+}
+.video-preview-loading progress { width: 100%; height: 8px; accent-color: #c6f69b; }
+
+.reconstruction-spinner { pointer-events: none; }
+
+.reconstruction-meter {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 10px 18px;
+}
+.reconstruction-meter progress {
+  flex: 1;
+  min-width: 0;
+  height: 8px;
+  accent-color: #c6f69b;
+}
+.reconstruction-percent {
+  min-width: 4ch;
+  text-align: end;
+  color: #d5e4cf;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+.reconstruction-clock {
+  display: inline-flex;
+  gap: 6px;
+  color: #aab9a5;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+.reconstruction-clock strong { color: #d5e4cf; }
 
 .reconstruction-status { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; padding: 12px 18px; color: #c6f69b; font-size: 13px; }
 

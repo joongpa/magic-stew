@@ -10,8 +10,9 @@ import {
   RoiTracker,
   roiTransform,
 } from "./detector";
-import { groupStickerProposals } from "./sticker-groups";
-import type { ModelManifest, Settings } from "./detector";
+import { groupStickerProposals, searchColorWeights, withStickerPoints } from "./sticker-groups";
+import { poseObservations } from "./pose-fitter";
+import type { FrameResult, ModelManifest, Settings } from "./detector";
 
 const manifest = JSON.parse(
   readFileSync(
@@ -155,6 +156,27 @@ test("sub-gate color evidence changes weights without admitting a new sticker", 
   assert.equal(sticker.colorScores[4], Math.fround(0.01));
 });
 
+test("pose fitting and search use one lab sticker per group with weights in the same order", () => {
+  const data = tensor([
+    row(3, 0.98), row(4, 0.92, 0.98, 81), row(5, 0.08, 0.98, 79),
+    row(5, 0.86, 0.98, 120), row(6, 0.94, 0.98, 60), row(0, 0.95),
+  ]);
+  const dims = [1, 16, 6];
+  const production = decodePose(data, dims, t, manifest, settings, false, true);
+  const groups = groupStickerProposals(production.stickerProposals!, production.stickerEvidence!);
+  assert.deepEqual(production.detections.map(point => point.classId), [3, 0, 6, 4]);
+  const detections = withStickerPoints(production.detections, groups);
+  assert.deepEqual(detections.map(point => point.classId), [3, 6, 0]);
+  assert.equal(detections[2].landmarkScores, undefined);
+  assert.deepEqual(poseObservations({ detections, transform: t } as FrameResult).observations.stickers,
+    [[80, 80], [60, 80]]);
+  const weights = searchColorWeights(detections)!;
+  assert.deepEqual(weights, groups.map(group => group.colorWeights));
+  assert.ok(weights[0]![1] > 0.4);
+  assert.ok(weights[0]![2] > 0.03);
+  assert.equal(searchColorWeights(decode(data, dims, t, manifest, settings)), undefined);
+});
+
 test("NMS precedes presence filtering, matching the native prediction order", () => {
   assert.equal(
     decode(
@@ -273,4 +295,31 @@ test("global prefilter and max-det precede per-class pose thresholds", () => {
     decode(tensor(rows), [1, 16, rows.length], t, manifest, settings).length,
     0,
   );
+});
+
+test("cube acquisition skips rejected boxes and overlapping alternatives", () => {
+  const transform = letterbox(640, 640, 640, false);
+  const outputs = new Float32Array([
+    110, 155, 440,
+    110, 110, 420,
+    100, 100, 80,
+    100, 100, 80,
+    0.95, 0.9, 0.8,
+  ]);
+  const shape = [1, 5, 3];
+  const initial = decodeCube(outputs, shape, transform, 0.25);
+  assert.deepEqual(initial?.box, [60, 60, 160, 160]);
+  const replacement = decodeCube(outputs, shape, transform, 0.25, [initial!.box]);
+  assert.deepEqual(replacement?.box, [400, 380, 480, 460]);
+  assert.equal(decodeCube(outputs, shape, transform, 0.25, [initial!.box, replacement!.box]), null);
+});
+
+test("an extra frame can update an isolated ROI without resetting the active tracker", () => {
+  const tracker = new RoiTracker();
+  const acquired = tracker.initialize({ box: [25, 25, 65, 65], score: 0.9 }, 100, 100, 0.25);
+  const isolated = tracker.copy();
+  isolated.observe([], 100, 100, 1.4, 0.18);
+  assert.equal(isolated.roi, null);
+  assert.deepEqual(tracker.roi, acquired);
+  assert.equal(tracker.cube?.score, 0.9);
 });

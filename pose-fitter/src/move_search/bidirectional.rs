@@ -274,7 +274,7 @@ impl Bidirectional {
                 .any(|g| {
                     goals
                         .iter()
-                        .any(|state| frontier::color(t, g, state, &color_ids).0 <= 0.1)
+                        .any(|state| frontier::anchor_color(t, g, state, &color_ids) <= 0.1)
                 });
             if solved_view {
                 cluster.push(index);
@@ -339,10 +339,9 @@ impl Bidirectional {
                             }
                         } else if p.rotation_limit.is_some() {
                             if let Some(best) = variants.iter().min_by(|a, b| {
-                                frontier::color(t, a, &t.identity, &self.color_ids)
-                                    .0
+                                frontier::anchor_color(t, a, &t.identity, &self.color_ids)
                                     .total_cmp(
-                                        &frontier::color(t, b, &t.identity, &self.color_ids).0,
+                                        &frontier::anchor_color(t, b, &t.identity, &self.color_ids),
                                     )
                             }) {
                                 endpoints.push(best.index);
@@ -428,11 +427,6 @@ impl Bidirectional {
             .iter()
             .flat_map(|batch| batch.scoring_indices.iter().map(move |&i| &batch.rows[i]))
         {
-            let Some(step) =
-                frontier::reverse_step(t, p, row, &node.context.state, &self.color_ids)
-            else {
-                continue;
-            };
             let mut state = vec![0; 54];
             for (target, &source) in row.sources.iter().enumerate() {
                 state[source] = node.context.state[target];
@@ -440,6 +434,11 @@ impl Bidirectional {
             if row.before.is_none() && state != t.identity {
                 continue;
             }
+            let Some(step) =
+                frontier::reverse_step(t, p, row, &state, &node.context.state, &self.color_ids)
+            else {
+                continue;
+            };
             let prior = p.previous.and_then(|i| {
                 row.before
                     .and_then(|cue| frames[i].geometry(cue))
@@ -473,7 +472,13 @@ impl Bidirectional {
                 rank,
             });
         }
-        candidates.sort_by(|a, b| rank_cmp(&a.rank, &b.rank));
+        candidates.sort_by(|a, b| rank_cmp(&a.rank, &b.rank).then_with(|| {
+            if p.has_color_weights {
+                b.choice.step.state_moves.is_empty().cmp(&a.choice.step.state_moves.is_empty())
+            } else {
+                Ordering::Equal
+            }
+        }));
         candidates
     }
     pub(super) fn run_backward(
@@ -856,6 +861,7 @@ mod tests {
                         assignment_classes: vec![],
                     }],
                     colors,
+                    color_weights: None,
                     landmark_count: Some(54),
                     flagged: Some(false),
                     geometry_flagged: Some(false),
@@ -1017,6 +1023,27 @@ mod tests {
                 + result["stats"]["backward_expanded"].as_u64().unwrap(),
             2
         );
+    }
+    #[test]
+    fn forward_side_scores_frames_while_input_is_open() {
+        let (config, frames) = inputs("R U");
+        let mut engine = Engine::new(config).unwrap();
+        engine.push(frames[0].clone()).unwrap();
+        assert!(engine.advance_side(1, 128).is_err());
+        let live = engine.advance_side(0, 128).unwrap();
+        assert_eq!(live["status"], "waiting_for_frames");
+        assert_eq!(live["ended"], false);
+        assert_eq!(live["color_progress"], serde_json::json!({"frame_index":0,"wrong_colors":0}));
+        assert!(live["meeting_states"].as_array().unwrap().iter().any(|node| node[0] == 0));
+        for frame in frames.into_iter().skip(1) {
+            engine.push(frame).unwrap();
+        }
+        engine.end().unwrap();
+        assert_eq!(engine.snapshot()["color_progress"], live["color_progress"]);
+        assert!(engine.advance_side(1, 1).is_ok());
+        let after = engine.advance_side(0, 0).unwrap();
+        assert_eq!(after["ended"], true);
+        assert!(!after["meeting_states"].as_array().unwrap().iter().any(|node| node[0] == 0));
     }
     #[test]
     fn backward_work_does_not_change_any_forward_progress_snapshot() {

@@ -205,37 +205,29 @@ test('timer forward search prepares fitting promises immediately, independently 
  await tick();assert.equal(worker.messages.at(-1).type,'end');
 });
 
-test('uploaded video times out after 30 seconds, retaining the last partial result and ignoring late replies', async t=>{
+test('uploaded video continues searching after 30 seconds and accepts the eventual solution', async t=>{
  setup(t);const clock=fakeTimers(t),received:any[]=[],errors:string[]=[];
  const search=new MoveSearch('http://localhost/',config,value=>received.push(value),message=>errors.push(message),true);
  const worker=WorkerStub.instances.at(-1)!;
  const partial={status:'running',steps:[{frame_index:0,state_moves:['R']}]};
  search.submit(0,frame,Promise.resolve(pose));await search.end();
  worker.onmessage({data:{type:'result',result:partial}});
- clock.tick(29_999);assert.equal(worker.terminated,false);
- await search.end(); // Repeated input closure must not extend the deadline.
- clock.tick(1);assert.equal(worker.terminated,true);
- assert.deepEqual(errors,['Reconstruction timed out after 30 seconds']);
- assert.deepEqual(received,[partial]);
- worker.onmessage({data:{type:'result',result:{status:'solved',steps:[]}}});
- assert.deepEqual(received,[partial]);
+ clock.tick(90_000);
+ assert.equal(worker.terminated,false);
+ assert.deepEqual(errors,[]);
+ const solved={status:'solved',steps:[]};
+ worker.onmessage({data:{type:'result',result:solved}});
+ assert.deepEqual(received,[partial,solved]);
+ search.dispose();
 });
 
-test('video deadline also terminates a search blocked by an unresolved fitting promise',t=>{
+test('uploaded video can finish fitting after 30 seconds',async t=>{
  const {search,worker,errors}=setup(t),clock=fakeTimers(t);
- search.submit(0,frame,new Promise<FittedPose>(()=>{}));void search.end();
- clock.tick(30_000);
- assert.equal(worker.terminated,true);assert.equal(errors.length,1);
+ const pending=gate();search.submit(0,frame,pending.promise);const ending=search.end();
+ clock.tick(90_000);
+ assert.equal(worker.terminated,false);assert.deepEqual(errors,[]);
  assert.equal(worker.messages.some(message=>message.type==='end'),false);
-});
-
-test('terminal video results and source replacement clear the deadline',async t=>{
- setup(t);const clock=fakeTimers(t),errors:string[]=[];
- for(const status of ['solved','already_solved','exhausted','state_limit','replaced']){
-  const search=new MoveSearch('http://localhost/',config,()=>{},message=>errors.push(message),true);
-  const worker=WorkerStub.instances.at(-1)!;await search.end();
-  if(status==='replaced')search.dispose();
-  else worker.onmessage({data:{type:'result',result:{status,steps:[]}}});
-  clock.tick(30_001);assert.deepEqual(errors,[]);search.dispose();
- }
+ pending.resolve(pose);await ending;
+ assert.equal(worker.messages.at(-1).type,'end');
+ search.dispose();
 });

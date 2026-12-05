@@ -1,9 +1,9 @@
 import {turnEvents,type TurnEvent} from './tps';
-import { RECONSTRUCTION_TIMEOUT_MS, type MoveSearchResult } from './move-search-types';
+import type { MoveSearchResult } from './move-search-types';
 
 export const TIMER_HOLD_MS = 300;
 export const TIMER_TAIL_SECONDS = 0.3;
-export const TIMER_SEARCH_LIMIT_MS = RECONSTRUCTION_TIMEOUT_MS;
+export const TIMER_SEARCH_LIMIT_MS = 30_000;
 export type Penalty = 'none' | '+2' | 'DNF';
 export interface TimerReconstructionResult {
   status: 'collecting' | 'waiting' | 'queued' | 'searching' | 'solved' | 'failed';

@@ -33,6 +33,15 @@ export class FrameSelector {
   }
 }
 
+export function videoFrameSelector(
+  metrics: { maxFrameRate: number; averageFrameRate: number; frameRateIsConstant: boolean },
+  minimumTimestamp = -Infinity,
+) {
+  const sourceFps = metrics.maxFrameRate <= 30.001 ? metrics.maxFrameRate :
+    metrics.frameRateIsConstant ? metrics.averageFrameRate : 0;
+  return new FrameSelector(sourceFps, 30, minimumTimestamp, metrics.averageFrameRate);
+}
+
 export interface SourceFrame {
   bitmap: ImageBitmap;
   timestamp: number;
@@ -118,13 +127,7 @@ export async function openVideoFile(file: File) {
     const previewSink = new CanvasSink(track, { poolSize: 1 });
     const thumbnailSink = new CanvasSink(track, { width: 144, height: 80, fit: "cover", poolSize: 1 });
     let iterator = sink.canvases();
-    const samplingFps =
-      metrics.maxFrameRate <= 30.001
-        ? metrics.maxFrameRate
-        : metrics.frameRateIsConstant
-          ? metrics.averageFrameRate
-          : 0;
-    let selector = new FrameSelector(samplingFps, 30, -Infinity, metrics.averageFrameRate);
+    let selector = videoFrameSelector(metrics);
     let closed = false;
     const prefetch = new FramePrefetcher(async () => {
       const activeIterator = iterator,
@@ -158,7 +161,7 @@ export async function openVideoFile(file: File) {
         prefetch.reset();
         void iterator.return().catch(() => {});
         iterator = sink.canvases(timestamp);
-        selector = new FrameSelector(samplingFps, 30, timestamp, metrics.averageFrameRate);
+        selector = videoFrameSelector(metrics, timestamp);
       },
       close() {
         closed = true;

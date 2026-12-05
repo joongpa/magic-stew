@@ -1,4 +1,3 @@
-export const RECONSTRUCTION_TIMEOUT_MS = 30_000;
 export type {SearchConfig as MoveSearchConfig} from '../../../pose-fitter/runtime/reconstruction-policy.mjs';
 export interface MoveStep {
   postprocessed?:boolean;
@@ -14,6 +13,7 @@ export interface MoveSearchResult {
   status:"running"|"waiting_for_frames"|"solved"|"already_solved"|"exhausted"|"state_limit";
   frames_received:number;frames_prepared:number;frames_searchable:number;blocked:number;pending:number;
   furthest_admitted_frames?:number;
+  color_progress?:{frame_index:number;wrong_colors:number}|null;
   search_direction?:"forward"|"bidirectional";
   bidirectional_fallback?:string;
   solved_anchor_frame?:number;join_frame_index?:number|null;

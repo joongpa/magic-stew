@@ -1,4 +1,4 @@
-import type { Box, StickerProposal } from "./detector";
+import type { Box, Detection, StickerProposal } from "./detector";
 
 export interface StickerGroup extends StickerProposal {
   proposalCount: number;
@@ -13,12 +13,23 @@ function overlaps(a: Box, b: Box): boolean {
   return union > 0 && intersection / union >= 0.35;
 }
 
-function sameSticker(seed: StickerProposal, proposal: StickerProposal): boolean {
+function sameSticker(seed: Detection, proposal: Detection): boolean {
   const a = seed.box;
   const b = proposal.box;
   const shortSide = Math.min(a[2] - a[0], a[3] - a[1], b[2] - b[0], b[3] - b[1]);
   return Math.hypot(seed.x - proposal.x, seed.y - proposal.y) <= 0.28 * shortSide &&
     overlaps(a, b);
+}
+
+export function withStickerPoints(detections: readonly Detection[], stickers: readonly Detection[]): Detection[] {
+  return [...stickers, ...detections.filter(point => point.classId < 3)];
+}
+
+/** Keep rows aligned with the sticker positions supplied to the pose fitter. */
+export function searchColorWeights(detections: readonly Detection[]): (number[] | null)[] | undefined {
+  const weights = detections.filter(detection => detection.classId >= 3)
+    .map(detection => detection.colorWeights ?? null);
+  return weights.some(weight => weight !== null) ? weights : undefined;
 }
 
 /** Only admitted proposals seed groups. Additional evidence must match an

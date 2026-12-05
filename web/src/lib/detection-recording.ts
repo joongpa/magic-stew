@@ -146,6 +146,7 @@ export class DetectionRecording {
       confidenceFields: {
         "result.detections[].score": "Pose per-object detection/class score",
         "result.detections[].presence": "Keypoint-presence score",
+        "result.detections[].colorWeights": "Normalized peak pose class scores in white, yellow, orange, red, blue, green order",
         "result.cube.score":
           "Separate cube bbox detector score from the last acquisition",
       },
@@ -159,7 +160,7 @@ export class DetectionRecording {
         "moveSearches[].result.steps[].recent_motion_penalty": "Queue-cost addition from this path's last eight normalized motion requirements, including the current step",
         "moveSearches[].result.steps[].required_tps_ratio": "Minimum endpoint motion requirement divided by the configured TPS budget; not measured physical TPS",
         "moveSearches[].result.steps[].color_match_count": "Unique projected sticker positions with valid color assignments, not raw detection count or number of correct colors",
-        "moveSearches[].result.steps[].color_error": "Color mismatch fraction; with zero assigned stickers, zero is a neutral placeholder and does not indicate observed agreement",
+        "moveSearches[].result.steps[].color_error": "Mean assigned-sticker color cost. Grouped weights support retained colors at 5% and changed colors at 30%. Zero assigned stickers provide neutral evidence.",
         "moveSearches[].result.steps[].orientation_symmetry_index": "Search-selected cube-frame symmetry from pose-fitter/tables/orientations.json; the six fitted geometries are unchanged",
         "result.fittedPose.stage": "cpu_pipeline means startup, initial, neighbors, orientation and recovery are complete",
         "result.fittedPose.pipelineVersion": "Content-addressed Rust/WASM asset loaded by the fitter",

@@ -1,7 +1,7 @@
 use super::{
     cube::Tables,
     motion_history::{required_tps_ratio, MotionHistory},
-    prepared::{Geometry, Prepared, Row, RowBatch, COLORS},
+    prepared::{ColorCost, Geometry, Prepared, Row, RowBatch, COLORS},
     Config,
 };
 use serde::Serialize;
@@ -135,19 +135,16 @@ pub struct Choice {
 }
 fn color_at(
     g: &Geometry,
-    state: &[u8],
-    colors: &[usize],
-    position: impl Fn(usize) -> usize,
+    expected_colors: impl Fn(usize) -> (usize, usize),
 ) -> (f64, usize, usize, usize) {
     let (mut correct, mut confused, mut forbidden) = (0, 0, 0);
     for (face, costs) in &g.observations {
-        let expected = colors[state[position(*face)] as usize];
-        if costs[expected] == 0. {
-            correct += 1;
-        } else if costs[expected] < 1. {
-            confused += 1;
-        } else {
-            forbidden += 1;
+        let (prior, expected) = expected_colors(*face);
+        let cost = if prior == expected { costs.hold[expected] } else { costs.change[expected] };
+        match cost {
+            ColorCost::Supported => correct += 1,
+            ColorCost::Confused => confused += 1,
+            ColorCost::Unsupported => forbidden += 1,
         }
     }
     let total = correct + confused + forbidden;
@@ -161,7 +158,21 @@ fn color_at(
     (error, correct, confused, forbidden)
 }
 pub(super) fn color(t: &Tables, g: &Geometry, state: &[u8], colors: &[usize]) -> (f64, usize, usize, usize) {
-    color_at(g, state, colors, |face| t.geometry_positions[face])
+    transition_color(t, g, state, state, colors)
+}
+
+pub(super) fn transition_color(
+    t: &Tables, g: &Geometry, before: &[u8], after: &[u8], colors: &[usize],
+) -> (f64, usize, usize, usize) {
+    color_at(g, |face| {
+        let position = t.geometry_positions[face];
+        (colors[before[position] as usize], colors[after[position] as usize])
+    })
+}
+
+/// The solved anchor establishes a color assignment without a prior hold state.
+pub(super) fn anchor_color(t: &Tables, g: &Geometry, state: &[u8], colors: &[usize]) -> f64 {
+    color_at(g, |face| (usize::MAX, colors[state[t.geometry_positions[face]] as usize])).0
 }
 
 // Sorting these descriptors never moves a cube state or clones move strings.
@@ -173,6 +184,7 @@ struct ScoredChoice {
     correct: usize,
     confused: usize,
     forbidden: usize,
+    moves: bool,
 }
 impl ScoredChoice {
     fn match_count(&self) -> usize {
@@ -278,6 +290,7 @@ fn score_choices<'a>(
                 correct: 0,
                 confused: 0,
                 forbidden: 0,
+                moves: false,
             }],
         };
     }
@@ -336,8 +349,9 @@ fn score_choices<'a>(
         let g = p.geometry(row.after).unwrap();
         // Pull only observed colors through the permutation; construct the full
         // successor state after sorting, when sibling deduplication needs it.
-        let (error, correct, confused, forbidden) = color_at(g, state, colors, |face| {
-            row.sources[t.geometry_positions[face]]
+        let (error, correct, confused, forbidden) = color_at(g, |face| {
+            let position = t.geometry_positions[face];
+            (colors[state[position] as usize], colors[state[row.sources[position]] as usize])
         });
         let zero_unassigned = correct + confused + forbidden == 0 && !g.signature.is_empty();
         if zero_unassigned && !p.flag_sparse_color_contexts {
@@ -356,6 +370,7 @@ fn score_choices<'a>(
             correct,
             confused,
             forbidden,
+            moves: !row.moves.is_empty(),
         });
     };
     if p.resolve_orientation {
@@ -393,7 +408,9 @@ fn score_choices<'a>(
             || allow_zero_color
     });
     // Keep the stable sort: original row order is the final tie breaker.
-    result.sort_by(|a, b| rank_cmp(&a.rank, &b.rank));
+    result.sort_by(|a, b| rank_cmp(&a.rank, &b.rank).then_with(|| {
+        if p.has_color_weights { a.moves.cmp(&b.moves) } else { Ordering::Equal }
+    }));
     ScoredChoices {
         frame: p,
         incoming_cue: cue,
@@ -422,9 +439,9 @@ pub(super) fn choices(
 }
 /// Score an already checked mechanical edge at its known successor. Reverse
 /// search inverts this row; it does not invent a second motion/pose model.
-pub(super) fn reverse_step(t: &Tables, p: &Prepared, row: &Row, state: &[u8], colors: &[usize]) -> Option<Step> {
+pub(super) fn reverse_step(t: &Tables, p: &Prepared, row: &Row, before: &[u8], after: &[u8], colors: &[usize]) -> Option<Step> {
     let g = p.geometry(row.after)?;
-    let (mut error, correct, confused, forbidden) = color(t, g, state, colors);
+    let (mut error, correct, confused, forbidden) = transition_color(t, g, before, after, colors);
     let count = correct + confused + forbidden;
     if count == 0 && !g.signature.is_empty() {
         let sparse = p.geometries.iter().all(|g| g.observations.len() <= p.color_evidence_threshold.unwrap_or(0));
@@ -471,10 +488,17 @@ struct Node {
     priority: f64,
     parent: Option<usize>,
     step: Option<SavedStep>,
+    color_check: Option<u8>,
     window: Vec<(usize, usize)>,
     motion_history: MotionHistory,
     color_priority: f64,
     status: u8,
+}
+
+#[derive(Clone, Copy, Serialize)]
+struct ColorProgress {
+    frame_index: usize,
+    wrong_colors: u8,
 }
 #[derive(Clone, Copy)]
 struct Entry {
@@ -528,6 +552,7 @@ pub struct Frontier {
     stage_start: usize,
     pub winner: Option<usize>,
     best: usize,
+    color_progress: Option<ColorProgress>,
     pub status: String,
     pub colors: Vec<String>,
     color_ids: Vec<usize>,
@@ -577,6 +602,7 @@ impl Frontier {
             priority: 0.,
             parent: None,
             step: None,
+            color_check: None,
             window: vec![],
             motion_history: MotionHistory::default(),
             color_priority: 0.,
@@ -593,6 +619,7 @@ impl Frontier {
             stage_start: 0,
             winner: None,
             best: 0,
+            color_progress: None,
             status: "waiting_for_frames".into(),
             colors,
             color_ids,
@@ -642,6 +669,15 @@ impl Frontier {
             self.nodes[old].status = 4;
         }
         let id = self.nodes.len();
+        if let (Some(wrong_colors), Some(step)) = (node.color_check, &node.step) {
+            let frame_index = step.frame_index();
+            if self.color_progress.is_none_or(|best| {
+                frame_index > best.frame_index
+                    || frame_index == best.frame_index && wrong_colors < best.wrong_colors
+            }) {
+                self.color_progress = Some(ColorProgress { frame_index, wrong_colors });
+            }
+        }
         node.status = 0;
         self.seen.insert(key, id);
         self.nodes.push(node);
@@ -895,6 +931,10 @@ impl Frontier {
                     priority,
                     parent: Some(id),
                     step: Some(step),
+                    color_check: {
+                        let wrong = candidate.confused + candidate.forbidden;
+                        (!flagged && total > 0 && wrong <= 1).then_some(wrong as u8)
+                    },
                     window,
                     motion_history,
                     color_priority,
@@ -938,7 +978,7 @@ impl Frontier {
         path.reverse();
         path
     }
-    pub(super) fn observe_meeting_events(&mut self) { self.meeting_events = Some(vec![0]); }
+    pub(super) fn observe_meeting_events(&mut self) { self.meeting_events.get_or_insert_with(|| vec![0]); }
     pub(super) fn take_meeting_events(&mut self) -> Vec<usize> { self.meeting_events.as_mut().map(std::mem::take).unwrap_or_default() }
     pub(super) fn node_context(&self, id: usize) -> Option<(usize, &[u8], Option<usize>)> {
         self.nodes.get(id).map(|node| (node.context.depth,node.context.state.as_slice(),node.context.cue))
@@ -963,6 +1003,7 @@ impl Frontier {
         serde_json::json!({"status":self.status,"stats":self.stats,"frames_received":frames.len()+waiting_preparation,
             "flagged_frames":frames.iter().filter(|f|f.flagged).map(|f|serde_json::json!({"frame":f.frame,"reason":f.reliability_reason})).collect::<Vec<_>>(),
             "furthest_admitted_frames":self.nodes[self.best].context.depth,
+            "color_progress":self.color_progress,
             "frames_prepared":frames.len()+waiting_preparation,"frames_searchable":frames.iter().take_while(|f|f.ready).count(),
             "pending":self.pending.len(),"blocked":self.blocked.iter().filter(|&&i|self.nodes[i].status==1).count(),
             "deferred":self.deferred.len(),"ended":ended,"steps":path,
@@ -1002,6 +1043,122 @@ mod flagged_tests {
             assignment_objects: vec![],
             assignment_projected: vec![],
             assignment_classes: vec![],
+        }
+    }
+
+    #[test]
+    fn color_progress_skips_unscored_flagged_and_high_mismatch_frames() {
+        let config = Config {
+            scramble: "R U".into(),
+            fps: 120.,
+            diagnostics: false,
+            expand_flagged_frames: true,
+            unrestricted_sticker_count: None,
+            ..Config::default()
+        };
+        let mut engine = Engine::new(config).unwrap();
+        let mut fit = synthetic_fit();
+        fit.nearest = vec![0, 1, 2, 3];
+        fit.valid = vec![true; 4];
+        let model_colors = ["white", "yellow", "orange", "red", "blue", "green"];
+        let colors: Vec<_> = fit.nearest.iter().map(|&face| {
+            engine.frontier.colors[engine.tables.identity[engine.tables.geometry_positions[face]] as usize].clone()
+        }).collect();
+        for (sequence, (wrong, flagged, has_fit)) in [
+            (0, false, false), (1, false, true), (2, false, true),
+            (0, true, true), (0, false, true),
+        ].into_iter().enumerate() {
+            let weights = colors.iter().enumerate().map(|(i, color)| {
+                let class = model_colors.iter().position(|name| name == color).unwrap();
+                let mut row = [0.; 6];
+                row[(class + usize::from(i < wrong)) % 6] = 1.;
+                Some(row)
+            }).collect();
+            engine.push(Frame {
+                sequence, frame: sequence,
+                bank: if has_fit { vec![fit.clone()] } else { vec![] },
+                colors: colors.clone(), color_weights: Some(weights),
+                flagged: Some(flagged), geometry_flagged: Some(false),
+                ..Frame::default()
+            }).unwrap();
+        }
+        engine.end().unwrap();
+        engine.advance(1);
+        assert!(engine.snapshot()["color_progress"].is_null());
+        engine.advance(1);
+        let progress = serde_json::json!({"frame_index": 1, "wrong_colors": 1});
+        assert_eq!(engine.snapshot()["color_progress"], progress);
+        engine.advance(2);
+        assert_eq!(engine.snapshot()["color_progress"], progress);
+        engine.advance(1);
+        assert_eq!(engine.snapshot()["color_progress"], serde_json::json!({"frame_index": 4, "wrong_colors": 0}));
+    }
+
+    #[test]
+    fn weight_thresholds_follow_color_changes_in_both_search_directions() {
+        let t = Tables::load();
+        let model_colors = ["white", "yellow", "orange", "red", "blue", "green"];
+        let names = t.colors("").unwrap();
+        let color_ids: Vec<_> = names.iter().map(|name| COLORS.iter().position(|c| c == name).unwrap()).collect();
+        let sources = &t.moves["R"];
+        let after: Vec<_> = sources.iter().map(|&position| t.identity[position]).collect();
+        let changed = (0..54).find(|&face| {
+            let position = t.geometry_positions[face];
+            names[t.identity[position] as usize] != names[after[position] as usize]
+        }).unwrap();
+        let unchanged = (0..54).find(|&face| {
+            let position = t.geometry_positions[face];
+            t.identity[position] != after[position]
+                && names[t.identity[position] as usize] == names[after[position] as usize]
+        }).unwrap();
+        let model_index = |face: usize, state: &[u8]| {
+            let name = &names[state[t.geometry_positions[face]] as usize];
+            model_colors.iter().position(|color| color == name).unwrap()
+        };
+        let old = model_index(changed, &t.identity);
+        let new = model_index(changed, &after);
+        let other = (0..6).find(|&i| i != old && i != new).unwrap();
+        let static_color = model_index(unchanged, &t.identity);
+        let mut weak_static = [0.; 6];
+        weak_static[static_color] = 0.05;
+        weak_static[(static_color + 1) % 6] = 0.95;
+        let mut fit = synthetic_fit();
+        fit.nearest = vec![changed, unchanged];
+        fit.valid = vec![true; 2];
+
+        for (hold_weight, move_weight, hold_error, move_error) in [
+            (0.05, 0.29, 0., 0.5),
+            (0.05, 0.30, 0., 0.),
+            (0.04, 0.30, 0.5, 0.),
+        ] {
+            let mut changed_weights = [0.; 6];
+            changed_weights[old] = hold_weight;
+            changed_weights[new] = move_weight;
+            changed_weights[other] = 1. - hold_weight - move_weight;
+            let mut prepared = super::super::prepared::compile(&t, &Config::default(), Frame {
+                bank: vec![fit.clone()],
+                colors: vec![model_colors[other].into(), model_colors[(static_color + 1) % 6].into()],
+                color_weights: Some(vec![Some(changed_weights), Some(weak_static)]),
+                ..Frame::default()
+            }).unwrap();
+            let move_row = Row {
+                before: None, after: 0, moves: Arc::new(vec!["R".into()]),
+                sources: Arc::new(sources.clone()), degrees: 90., budget: 90., motion: None,
+            };
+            let hold_row = Row { moves: Arc::new(vec![]), sources: Arc::new((0..54).collect()), ..move_row.clone() };
+            prepared.rows = vec![move_row, hold_row];
+            prepared.scoring_rows.insert(None, vec![0, 1]);
+            let options = choices(&t, &prepared, &t.identity, None, &color_ids);
+            assert_eq!(options[0].step.state_moves.is_empty(), hold_error <= move_error);
+            for option in options {
+                let moved = !option.step.state_moves.is_empty();
+                let expected = if moved { move_error } else { hold_error };
+                assert_eq!(option.step.color_error, expected);
+                let reverse = reverse_step(&t, &prepared, &prepared.rows[usize::from(!moved)],
+                    &t.identity, &option.state, &color_ids).unwrap();
+                assert_eq!(reverse.color_error, expected);
+                assert_eq!(reverse.color_match_count, 2);
+            }
         }
     }
 
@@ -1236,7 +1393,8 @@ mod flagged_tests {
         let colors = vec!["white".to_string(); 8];
         let inputs: Vec<_> = [vec![dense.clone()], middle_bank, vec![dense]].into_iter().enumerate()
             .map(|(sequence, bank)| Frame {sequence, frame:sequence, bank, colors:colors.clone(),
-                landmark_count:Some(20), flagged:Some(false), geometry_flagged:Some(false)}).collect();
+                landmark_count:Some(20), flagged:Some(false), geometry_flagged:Some(false),
+                color_weights:None}).collect();
         for feature in [true, false] {
         let mut engine = Engine::new(Config {expand_flagged_frames:feature,..config.clone()}).unwrap();
         for frame in &inputs { engine.push(frame.clone()).unwrap(); }
@@ -1295,7 +1453,7 @@ mod flagged_tests {
             pause_at_live_frontier:false,..Config::default()
         }).unwrap();
         engine.push(Frame {sequence:0,frame:0,bank:vec![dense],colors:vec!["white".into();8],
-            landmark_count:Some(20),flagged:Some(false),geometry_flagged:Some(false)}).unwrap();
+            landmark_count:Some(20),flagged:Some(false),geometry_flagged:Some(false),color_weights:None}).unwrap();
         engine.end().unwrap();
         assert!(engine.frames[0].held && !engine.frames[0].flagged);
         engine.advance(1);
@@ -1335,7 +1493,7 @@ mod flagged_tests {
             ] {
                 engine.push(Frame {sequence,frame:sequence,bank:vec![fit],
                     colors:vec!["white".into();8],landmark_count:Some(20),
-                    flagged:Some(flagged),geometry_flagged}).unwrap();
+                    flagged:Some(flagged),geometry_flagged,color_weights:None}).unwrap();
             }
             engine.end().unwrap();
             let rows=super::super::prepared::orientation_rows(&engine.tables,
@@ -1363,7 +1521,7 @@ mod flagged_tests {
             }).unwrap();
             for (sequence,bank) in [vec![dense.clone()],bank].into_iter().enumerate() {
                 engine.push(Frame {sequence,frame:sequence,bank,colors:vec!["white".into();8],
-                    landmark_count:Some(20),flagged:Some(false),geometry_flagged:Some(false)}).unwrap();
+                    landmark_count:Some(20),flagged:Some(false),geometry_flagged:Some(false),color_weights:None}).unwrap();
             }
             engine.end().unwrap();
             engine

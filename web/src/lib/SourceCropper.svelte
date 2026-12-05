@@ -3,8 +3,8 @@
   import {FULL_CROP, boundedCrop, cropFromPoints, cropPixels, dragCrop} from './source-crop';
   import type {CropHandle, SourceCrop} from './source-crop';
 
-  let {url, width, height, initial, kind, onapply, oncancel}: {
-    url: string; width: number; height: number; initial?: SourceCrop; kind: 'image' | 'video';
+  let {url, width, height, initial, kind, note, onapply, oncancel}: {
+    url: string; width: number; height: number; initial?: SourceCrop; kind: 'image' | 'video'; note?: string;
     onapply(crop: SourceCrop | undefined): void; oncancel(): void;
   } = $props();
   let dialog: HTMLDialogElement, surface: HTMLDivElement;
@@ -70,7 +70,7 @@
         aria-label={`Resize crop ${handleNames[handle]}`} onkeydown={event => keyboard(event, handle)}></button>{/each}
     </div>
   </div>
-  <p class="crop-note">{kind === 'video' ? 'This crop applies to every frame and locks when reconstruction starts.' : 'Only this area will be sent to the detector.'}</p>
+  <p class="crop-note">{note ?? (kind === 'video' ? 'This crop applies to every frame. You can adjust it from solve setup or review.' : 'Only this area will be sent to the detector.')}</p>
   <div class="crop-actions">
     <button type="button" class="small" onclick={() => {selection = {...FULL_CROP}; drawNew = true;}}>Reset to full frame</button>
     <div><button type="button" class="small" onclick={oncancel}>Cancel</button><button type="button" class="primary" onclick={apply}>Apply crop</button></div>
@@ -84,7 +84,7 @@
   h2 {margin:0;font-size:18px;}
   .crop-heading span {font-size:12px;font-variant-numeric:tabular-nums;color:#c6f69b;}
   .crop-instructions,.crop-note {font-size:12px;line-height:1.5;color:#a4b19a;margin:12px 0;}
-  .crop-surface {position:relative;width:fit-content;max-width:100%;margin:auto;overflow:hidden;touch-action:none;user-select:none;line-height:0;cursor:crosshair;}
+  .crop-surface {position:relative;width:fit-content;max-width:100%;margin:auto;overflow:clip;touch-action:none;user-select:none;line-height:0;cursor:crosshair;}
   .crop-surface img {display:block;max-width:100%;max-height:60dvh;width:auto;height:auto;pointer-events:none;}
   .crop-selection {position:absolute;box-sizing:border-box;border:2px solid #c6f69b;box-shadow:0 0 0 200vmax #020805a6;}
   .crop-move {position:absolute;inset:0;width:100%;height:100%;background:transparent;border:0;border-radius:0;cursor:move;}

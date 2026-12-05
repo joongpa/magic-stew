@@ -5,21 +5,36 @@ const tick=()=>new Promise<void>(resolve=>setImmediate(resolve));
 const state=Array.from({length:54},(_,i)=>i);
 function setup(limit=1000,rejectJoin=false,backwardInitFails=false){
  const calls:any[][]=[[],[]],pending:any[]=[[],[]],disposed=[false,false],reports:any[]=[],errors:any[]=[];
+ const winners:any[]=[];
  const result=(count=0,status='running')=>({status,stats:{evaluated_states:count,furthest_frames:0,branch_stage:0},steps:[],pending:1,solved_frame_index:null,pipelineVersion:'test.wasm',solved_anchor_frame:1});
  const driver=new ParallelSearch({spawn:direction=>({
   request:async request=>{calls[direction].push(request);
    if(direction===1&&request.type==='init'&&backwardInitFails)throw Error('backward startup failed');
-   if(request.type==='advance_side')return new Promise((resolve,reject)=>pending[direction].push({request,resolve,reject}));
+   if(request.type==='advance_side')return new Promise((resolve,reject)=>pending[direction].push({request,reject,resolve:(reply:any)=>{
+    if(['solved','already_solved'].includes(reply.status))winners[direction]=reply;
+    resolve(reply);
+   }}));
    if(request.type==='path')return {steps:[{frame_index:1,state_moves:['R']}]};
    if(request.type==='complete_join'){if(rejectJoin)throw Error('illegal joined edge');return {...result(0,'solved'),stats:request.stats};}
-   return result();},dispose:()=>{disposed[direction]=true;}}),
+   return winners[direction]??result();},dispose:()=>{disposed[direction]=true;}}),
   report:message=>reports.push(message),error:error=>errors.push(error),now:()=>0});
  driver.request({type:'init',config:{scramble:'R',bidirectional:true,state_limit:limit}});
  return {driver,calls,pending,disposed,reports,errors,result};
 }
-test('parallel frontiers start only after fitting ends and have concurrent work in flight',async()=>{
- const h=setup();h.driver.request({type:'frame',frame:{sequence:0}});
- assert.deepEqual(h.calls,[[],[]]);h.driver.request({type:'end'});await tick();
+test('the forward search publishes live color progress and the backward worker starts at EOF',async()=>{
+ const h=setup();
+ h.driver.request({type:'frame',frame:{sequence:1}});await tick();
+ assert.deepEqual(h.calls.map(calls=>calls.map(call=>call.type)),[['init'],[]]);
+ h.driver.request({type:'frame',frame:{sequence:0}});await tick();
+ assert.deepEqual(h.calls[0].filter(call=>call.type==='frame').map(call=>call.frame.sequence),[0,1]);
+ assert.equal(h.pending[0].length,1);assert.equal(h.calls[1].length,0);
+ const progress={frame_index:15,wrong_colors:1};
+ h.pending[0].shift().resolve({...h.result(1,'waiting_for_frames'),color_progress:progress});await tick();
+ assert.deepEqual(h.reports.at(-1).result.color_progress,progress);
+ assert.equal(h.reports.at(-1).ended,false);
+ assert.equal(h.pending[0].length,0);
+ assert.deepEqual(h.reports.flatMap(message=>message.actions).map(action=>action.type),['frame','frame','advance_side']);
+ h.driver.request({type:'end'});await tick();
  assert.equal(h.pending[0].length,1);assert.equal(h.pending[1].length,1);
  assert.equal(h.pending[0][0].request.direction,0);assert.equal(h.pending[1][0].request.direction,1);
  assert.equal(h.reports.at(-1).result.status,'running');
@@ -67,9 +82,23 @@ test('an invalid joined path is an error and never a solved reconstruction',asyn
  assert.equal(h.errors.length,1);assert.match(String(h.errors[0]),/illegal joined edge/);
  assert.ok(h.reports.every(message=>message.result.status!=='solved'));assert.deepEqual(h.disposed,[true,true]);
 });
-test('cancelling a source before EOF never spawns search workers',()=>{
+test('cancelling before EOF stops the live forward worker and skips backward search',()=>{
  const h=setup();h.driver.request({type:'frame',frame:{sequence:0}});h.driver.dispose();h.driver.request({type:'end'});
- assert.deepEqual(h.calls,[[],[]]);
+ assert.deepEqual(h.calls.map(calls=>calls.map(call=>call.type)),[['init'],[]]);
+ assert.deepEqual(h.disposed,[true,false]);
+});
+test('an early forward solution keeps receiving frames for review and skips backward search',async()=>{
+ const h=setup();
+ h.driver.request({type:'frame',frame:{sequence:0}});await tick();
+ h.pending[0].shift().resolve(h.result(1,'solved'));await tick();
+ assert.equal(h.reports.at(-1).ended,false);
+ assert.notEqual(h.reports.at(-1).result.status,'solved');
+ h.driver.request({type:'frame',frame:{sequence:1}});h.driver.request({type:'end'});await tick();
+ assert.equal(h.reports.at(-1).result.status,'solved');
+ assert.equal(h.reports.at(-1).ended,true);
+ assert.deepEqual(h.reports.flatMap(message=>message.actions).map(action=>action.type),['frame','advance_side','frame','end']);
+ assert.deepEqual(h.calls[1],[]);
+ assert.deepEqual(h.disposed,[true,false]);
 });
 test('a failed backward worker leaves the independent forward worker running',async()=>{
  const h=setup();h.driver.request({type:'end'});await tick();

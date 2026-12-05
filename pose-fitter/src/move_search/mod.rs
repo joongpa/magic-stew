@@ -45,8 +45,8 @@ pub struct Config {
     pub preserve_hold: bool,
     /// Retain optional per-step telemetry. Scoring and essential path data are unchanged.
     pub diagnostics: bool,
-    /// Wait for input closure, then search from both the scramble and a solved
-    /// end-frame anchor. Legacy callers retain streaming forward exploration.
+    /// Use a solved end-frame anchor for backward search. The directional API
+    /// can search forward while input is open.
     pub bidirectional: bool,
     pub postprocess_identity_loops: bool,
     pub postprocess_color_tolerance: f64,
@@ -85,6 +85,9 @@ pub struct Frame {
     pub frame: usize,
     pub bank: Vec<Fit>,
     pub colors: Vec<String>,
+    /// Optional per-sticker weights ordered white, yellow, orange, red, blue, green.
+    #[serde(default)]
+    pub color_weights: Option<Vec<Option<[f64; 6]>>>,
     #[serde(default)]
     pub landmark_count: Option<usize>,
     #[serde(default)]
@@ -285,13 +288,15 @@ impl Engine {
     /// Direction zero invokes the original forward frontier without a wrapper
     /// changing its candidate admission, dominance, or queue order.
     pub fn advance_side(&mut self, direction: usize, budget: usize) -> Result<serde_json::Value,String> {
-        if !self.ended || !self.config.bidirectional {return Err("Directional search requires completed bidirectional input".into());}
+        if !self.config.bidirectional {return Err("Directional search requires bidirectional mode".into());}
+        if direction == 1 && !self.ended {return Err("Backward search requires completed input".into());}
         self.external_side_used=true;
         let mut result;
         let meetings:Vec<_>=match direction {
             0=>{
-                self.frontier.run(&self.tables,&self.config,&self.frames,true,budget.min(128));
-                result=self.frontier.snapshot(&self.frames,0,true);
+                self.frontier.observe_meeting_events();
+                self.frontier.run(&self.tables,&self.config,&self.frames,self.ended,budget.min(128));
+                result=self.frontier.snapshot(&self.frames,self.pending.len(),self.ended);
                 self.frontier.take_meeting_events().into_iter().map(|id|{
                     let(depth,state,cue)=self.frontier.node_context(id).unwrap();
                     let(state,cue)=meeting_context(&self.tables,&self.frames,depth,state,cue);
@@ -381,7 +386,7 @@ impl Engine {
                         for &index in &rows.scoring_indices {
                             let row=&rows.rows[index];
                             if row.sources.iter().map(|&i|state[i]).eq(expected.iter().copied()) {
-                                selected=frontier::reverse_step(&self.tables,p,row,expected,&color_ids);break;
+                                selected=frontier::reverse_step(&self.tables,p,row,&state,expected,&color_ids);break;
                             }
                         }
                         if selected.is_some(){break;}

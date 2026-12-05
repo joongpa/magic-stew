@@ -20,14 +20,41 @@ npm run dev
 Open the printed localhost URL in a browser with WebGPU support. Image and video
 uploads use the detector at `/`; camera solves use the cube timer at `/timer`.
 Use **Crop image** or **Crop video** to select the area sent to the detector.
-A video's crop locks when reconstruction starts and stays locked during review
-and range adjustments. Upload a new file or clear the source to reset it.
+From review, use **Crop video** to revise the crop while keeping the selected
+time range. Applying a crop returns to solve setup and clears the detections
+and fits from the previous crop. During reconstruction, cancel to return to
+setup and edit the crop.
+
+The current uploaded video, trim, crop, and scramble are stored in this
+browser. Refresh reopens solve setup. Use **Clear** to remove the saved video.
+
+The app prepares a lower-resolution preview locally when opening a video.
+Trim handles scrub through these cached frames. Typed trim times can preview
+the original frame, and reconstruction uses the original video.
+
+Uploaded-video reconstruction shows a progress bar, percentage, and elapsed
+time beneath the footage. The bar tracks the furthest frame where a search
+candidate has usable sticker evidence and at most one wrong color. The forward
+search starts as fitted frames arrive. The backward search starts after the
+video pass if reconstruction still needs it. If progress stays at the same
+point for 20 seconds, reconstruction stops and opens the available partial
+result in review.
 Camera access requires browser permission and HTTPS or localhost. Hold space
 for 0.3 seconds and release to start a solve; any newly pressed key stops it.
+
+## Cube Pose Labeler
+
+Open `/pose-labeler/` on the local dev server to trim solve videos, draft pose
+annotations, and review sampled frames. See the [real footage labeling
+guide](../model-support/README.md#label-real-solve-footage) for shortcuts and
+training export.
 
 ## Detector Lab
 
 Open `/detector-lab/` on the same localhost server and load a local video.
+Scrub to a representative frame and use **Crop video** to select the area
+for both detectors. Select **Start analysis** to process the clip using
+that crop or using the full frame if you skip cropping.
 The separate viewer uses the main app's detector manifest, inference worker,
 video decoder, and sequential ROI tracking. It plays a silent preview and runs
 detection in the background so you can scrub while analysis progresses.
@@ -36,7 +63,7 @@ over the zoomed video or drag to pan, and select **Fit** to reset. Markers
 stay the same on-screen size. Hover a landmark to see the model scores for all three
 landmark classes and the separate keypoint-presence score.
 
-Switch between **Web app NMS**, **Grouped stickers**, and **Raw stickers** on
+Switch between **Class-aware NMS**, **Grouped stickers**, and **Raw stickers** on
 the displayed frame. A sticker must pass the same 0.90 pose object/class
 score gate and separate keypoint-presence floor to appear. In grouped mode,
 nearby proposals below 0.90 can still contribute evidence if their boxes and
@@ -45,6 +72,14 @@ Grouping takes the peak score per color across those proposals. The inspector
 reports these scores and their normalized weights. The weights are relative evidence, not calibrated
 probabilities. Landmark suppression and ROI tracking use the main app's
 baseline detections in every mode.
+
+The main app uses **Grouped stickers** for display, pose fitting, and move
+search. The fitter receives one point per group and move search uses the
+weights from those same groups. A weight of at least 5% supports keeping a
+sticker's expected color. A candidate move that changes it gets support at 30%
+or higher. These thresholds score individual stickers. Search still ranks
+whole states using all assigned stickers and pose geometry. The sticker
+admission gate remains 0.90 by default.
 
 ## Export a solve video
 

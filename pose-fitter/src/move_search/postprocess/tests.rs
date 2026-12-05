@@ -62,6 +62,7 @@ fn recording(
                     .map(|&f| colors[observed[t.geometry_positions[f]] as usize].clone())
                     .collect(),
                 landmark_count: Some(54),
+                color_weights: None,
                 flagged: Some(false),
                 geometry_flagged: Some(false),
             })

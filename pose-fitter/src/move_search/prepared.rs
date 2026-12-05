@@ -20,7 +20,18 @@ pub struct Geometry {
     pub inliers: usize,
     pub p90: f64,
     pub layer_inliers: usize,
-    pub observations: Vec<(usize, [f64; 6])>,
+    pub observations: Vec<(usize, ColorCosts)>,
+}
+#[derive(Clone, Copy)]
+pub struct ColorCosts {
+    pub hold: [ColorCost; 6],
+    pub change: [ColorCost; 6],
+}
+#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
+pub enum ColorCost {
+    Supported,
+    Confused,
+    Unsupported,
 }
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Row {
@@ -70,6 +81,7 @@ pub struct Prepared {
     pub geometry_flagged: bool,
     pub flag_sparse_color_contexts: bool,
     pub color_evidence_threshold: Option<usize>,
+    pub has_color_weights: bool,
     pub reliability_reason: Option<&'static str>,
     pub resolve_orientation: bool,
     pub rotation_limit: Option<f64>,
@@ -105,6 +117,15 @@ impl From<&Shape> for ShapeKey {
     }
 }
 pub const COLORS: [&str; 6] = ["blue", "green", "orange", "red", "white", "yellow"];
+const MODEL_COLOR_INDEX: [usize; 6] = [4, 5, 2, 3, 0, 1];
+const HOLD_COLOR_WEIGHT: f64 = 0.05;
+const CHANGE_COLOR_WEIGHT: f64 = 0.30;
+
+fn weighted_color_costs(weights: [f64; 6], threshold: f64) -> [ColorCost; 6] {
+    MODEL_COLOR_INDEX.map(|i| {
+        if weights[i] >= threshold { ColorCost::Supported } else { ColorCost::Unsupported }
+    })
+}
 fn balance(t: &Tables, k: f64, s: f64) -> f64 {
     0.5 * (k / t.keypoint_scale).clamp(0., 1.) + 0.5 * (s / t.sticker_scale).clamp(0., 1.)
 }
@@ -129,6 +150,33 @@ pub fn compile(t: &Tables, c: &Config, input: Frame) -> Result<Prepared, String>
     if input.colors.iter().any(|s| !COLORS.contains(&s.as_str())) {
         return Err("Unknown sticker color".into());
     }
+    if input.color_weights.as_ref().is_some_and(|weights| {
+        weights.len() != input.colors.len() || weights.iter().flatten().any(|row| {
+            row.iter().any(|w| !(0. ..=1.).contains(w))
+                || (row.iter().sum::<f64>() - 1.).abs() > 1e-6
+        })
+    }) {
+        return Err("Color weights must be normalized and aligned with sticker observations".into());
+    }
+    let has_color_weights = input.color_weights.as_ref().is_some_and(|weights| weights.iter().any(Option::is_some));
+    let sticker_costs: Vec<_> = input.colors.iter().enumerate().map(|(index, predicted)| {
+        if let Some(weights) = input.color_weights.as_ref().and_then(|rows| rows[index]) {
+            return ColorCosts {
+                hold: weighted_color_costs(weights, HOLD_COLOR_WEIGHT),
+                change: weighted_color_costs(weights, CHANGE_COLOR_WEIGHT),
+            };
+        }
+        let legacy = COLORS.map(|truth| {
+            if truth == predicted {
+                ColorCost::Supported
+            } else if t.confusion[truth].contains(predicted) {
+                ColorCost::Confused
+            } else {
+                ColorCost::Unsupported
+            }
+        });
+        ColorCosts { hold: legacy, change: legacy }
+    }).collect();
     let held = c.turning_start_frame.is_some_and(|end| input.frame <= end) || input.bank.is_empty();
     let mut geometries: Vec<Geometry> = vec![];
     let mut ordinary = 0;
@@ -160,19 +208,13 @@ pub fn compile(t: &Tables, c: &Config, input: Frame) -> Result<Prepared, String>
                 .zip(&f.valid)
                 .map(|(&i, &v)| if v { i } else { 255 })
                 .collect();
-            let mut costs: BTreeMap<usize, [f64; 6]> = BTreeMap::new();
-            for ((&face, &valid), predicted) in f.nearest.iter().zip(&f.valid).zip(&input.colors) {
+            let mut costs: BTreeMap<usize, ColorCosts> = BTreeMap::new();
+            for ((&face, &valid), observed) in f.nearest.iter().zip(&f.valid).zip(&sticker_costs) {
                 if valid {
-                    let row = costs.entry(face).or_insert([1.; 6]);
-                    for (i, truth) in COLORS.iter().enumerate() {
-                        let cost = if *truth == predicted {
-                            0.
-                        } else if t.confusion[*truth].contains(predicted) {
-                            0.5
-                        } else {
-                            1.
-                        };
-                        row[i] = row[i].min(cost);
+                    let row = costs.entry(face).or_insert(*observed);
+                    for i in 0..6 {
+                        row.hold[i] = row.hold[i].min(observed.hold[i]);
+                        row.change[i] = row.change[i].min(observed.change[i]);
                     }
                 }
             }
@@ -228,6 +270,7 @@ pub fn compile(t: &Tables, c: &Config, input: Frame) -> Result<Prepared, String>
         geometry_flagged,
         flag_sparse_color_contexts: c.expand_flagged_frames,
         color_evidence_threshold: c.unrestricted_sticker_count,
+        has_color_weights,
         reliability_reason: flagged.then_some(reason.unwrap_or("explicit_flag")),
         resolve_orientation: c.resolve_orientation_ambiguity,
         rotation_limit: None,

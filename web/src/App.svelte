@@ -21,8 +21,10 @@
   import { VideoResultCache, videoResultKey } from "./lib/video-result-cache";
   import type { SavedVideoResult } from "./lib/video-result-cache";
   import { MoveSearch } from "./lib/move-search";
-  import type { MoveSearchResult,MoveSearchConfig } from "./lib/move-search-types";
-  import { trimRange, timecode } from "./lib/solve-range";
+  import type { MoveSearchResult, MoveSearchConfig } from "./lib/move-search-types";
+  import { trimRange, timecode, type SolveRange } from "./lib/solve-range";
+  import { trimPreviewFrameAt, type TrimPreviewFrame, type TrimPreviewMessage } from "./lib/trim-preview";
+  import { VideoSessionStorage, type VideoSetup } from "./lib/video-session-storage";
   import { projectedWireframe, poseIsFlagged } from "./lib/reconstruction-view";
   import { buildColorTimeline } from "./lib/cube-colors";
   import { buildProjectedCubeTimeline, projectedCubeAtFrame } from "./lib/projected-cube";
@@ -95,7 +97,7 @@
   function selectTab(tab:WorkspaceTab,pushHistory=true) {
     if (timerBusy || tab === activeTab) return;
     if (tab === 'timer') {
-      if (sourceKind !== 'none' && sourceKind !== 'camera') stopSource();
+      if (sourceKind !== 'camera' && (sourceKind !== 'none' || uploadedFile)) stopSource();
       moveSearch?.dispose(); moveSearch = undefined; searchResult = undefined; searchError = '';
       activeRunId = undefined;
       if (sourceKind === 'camera') timerCamera = true;
@@ -104,6 +106,7 @@
     activeTab = tab;
     if(pushHistory)history.pushState(null,'',workspacePath(tab,workspaceBase));
     document.getElementById('workspace-panel')?.focus({ preventScroll: true });
+    if (tab === "detector" && sourceKind === "none") void restoreVideo();
   }
   function navigateTab(event:MouseEvent,tab:WorkspaceTab){
     if(timerBusy){event.preventDefault();return;}
@@ -191,21 +194,73 @@
   let presentedTimestamp=$state(0);
   let requestedReviewTimestamp:number|undefined,reviewInProgress=false;
   let videoInputComplete = $state(false);
+  let videoReconstructionCancelled = $state(false);
+  let videoReconstructionStalled = $state(false);
+  const videoProgressStallMs = 20_000;
   let trimming = $state(false), solveStart = $state(0), solveEnd = $state(0);
   let uploadedFile = $state.raw<File>();
+  const videoStorage = new VideoSessionStorage();
+  let videoSessionId = $state<string>();
+  let videoStorageError = $state("");
   let exportOpen = $state(false);
   let editedExportMoves=$state.raw<ExportMoveReplay>();
   let projectedView=$state.raw<Quaternion>([0,0,0,1]);
   let sourceCrop = $state<SourceCrop>();
-  let cropLocked = $state(false), cropLoading = $state(false);
+  let cropLoading = $state(false);
   let cropPreview = $state<{url: string; width: number; height: number; kind: 'image' | 'video'}>();
+  function videoSetup(): VideoSetup {
+    return { range: { start: solveStart, end: solveEnd },
+      crop: sourceCrop && { ...sourceCrop }, scramble: initialScramble };
+  }
+  $effect(() => {
+    const id = videoSessionId;
+    if (sourceKind === "video" && id) void videoStorage.updateSetup(id, videoSetup()).catch(() => {
+      if (videoSessionId === id) videoStorageError = "Could not save the current solve setup in this browser.";
+    });
+  });
   let thumbnails = $state<string[]>([]);
+  let openingVideo = $state(false), trimPreviewProgress = $state<number>();
+  const videoPreviewLoading = $derived(openingVideo || trimPreviewProgress !== undefined);
+  let trimPreviewWorker: Worker | undefined;
+  let trimPreviewFrames: TrimPreviewFrame[] = [];
+  let trimPreviewPending: { timestamp: number; exact: boolean; version: number; token: number } | undefined;
+  let trimPreviewDrawing = false;
   let previewVersion = 0, searchOriginTimestamp = 0;
   let reviewInitialized = $state(false);
   const reconstructionChoices = $derived(new Map(searchResult?.steps.map(step => [step.frame_index, step.geometry_option_index] as const) ?? []));
   const reconstructionFlags = $derived(new Map(searchResult?.steps.map(step => [step.frame_index,step.pose_flagged === true] as const) ?? []));
-  const reconstructionComplete = $derived(videoInputComplete && (!searchEnabled || !!searchError ||
+  const reconstructionComplete = $derived(videoInputComplete && (videoReconstructionStalled || !searchEnabled || !!searchError ||
     !!searchResult && ["solved", "already_solved", "exhausted", "state_limit"].includes(searchResult.status)));
+  const videoReconstructing = $derived(sourceKind === "video" && !trimming && !reconstructionComplete);
+  const reconstructionDuration = $derived(Math.max(0.001, solveEnd - solveStart));
+  const reconstructionCoverage = $derived.by(() => {
+    const checked = searchResult?.color_progress;
+    const reached = searchEnabled ? (checked ? checked.frame_index / (sourceFps || 30) : solveStart) : position;
+    return Math.max(0, Math.min(reconstructionDuration, reached - solveStart));
+  });
+  $effect(() => {
+    if (!videoReconstructing) return;
+    const coverage = reconstructionCoverage, token = generation;
+    const deadline = window.setTimeout(() => {
+      if (token === generation && reconstructionCoverage === coverage) cancelVideoReconstruction(true);
+    }, videoProgressStallMs);
+    return () => window.clearTimeout(deadline);
+  });
+  let reconstructionStartedAt = $state<number>();
+  let reconstructionElapsed = $state(0);
+  const reconstructionClock = $derived(`${Math.floor(reconstructionElapsed / 60)}:${String(reconstructionElapsed % 60).padStart(2, "0")}`);
+  $effect(() => {
+    const start = reconstructionStartedAt;
+    if (!videoReconstructing || start === undefined) return;
+    const update = () => {
+      reconstructionElapsed = Math.floor((performance.now() - start) / 1000);
+    };
+    update();
+    const ticker = window.setInterval(update, 250);
+    return () => window.clearInterval(ticker);
+  });
+  const cropEditable = $derived(sourceKind === "image" ||
+    sourceKind === "video" && (trimming || reconstructionComplete));
   const recording = new DetectionRecording();
   const timerDiagnostics = new TimerDiagnostics(recording, persistDiagnostics);
   let diagnosticsWorker:Worker|undefined;
@@ -356,9 +411,12 @@
   $effect(() => {
     if (!reviewInitialized && sourceKind === "video" && reconstructionComplete && !trimming) {
       reviewInitialized = true;
-      // Enter review paused at the first saved frame, once per reconstruction.
-      // Later result updates and playback reaching the end must not rewind it.
-      untrack(() => { void requestReview(reviewRows[0]?.timestamp ?? solveStart); });
+      // Open partial review at the end of the recovered path.
+      untrack(() => {
+        const lastStep = videoReconstructionStalled ? searchResult?.steps.at(-1) : undefined;
+        const timestamp = lastStep ? lastStep.frame_index / (sourceFps || 30) : solveStart;
+        void requestReview(reviewRows[reviewIndex(reviewRows, timestamp)]?.timestamp ?? timestamp);
+      });
     }
   });
   const poseFittingOptions = () => timerCamera ? {scramble:'',turningStartFrame:null,originSeconds:0,camera:true} : ({scramble:moveSearch?.config.scramble ?? initialScramble.trim(),
@@ -388,6 +446,7 @@
       startSeconds:sourceKind==="video"?solveStart:undefined,endSeconds:sourceKind==="video"?solveEnd:undefined});
     const runId=recording.startRun(token,config,{policyVersion:POLICY_VERSION,appOrigin:location.origin,
       poseWorkers:poseWorkerCount(navigator.hardwareConcurrency),admissionCapacity:ADMISSION_CAPACITY,
+      reconstructionTimeoutMs:sourceKind === "video" ? null : undefined,
       detector:{poseSize:size,backend,preprocessing:detectorPreprocessing,settings:settings(),models:detectorIdentity}});
     activeRunId=runId;
     if(config.diagnostics!==false)void recording.setFingerprints(runId,runtimeFingerprints()).catch(()=>{});
@@ -419,7 +478,6 @@
   }
   async function finishMoveSearch() {
     const token = generation, activeSearch = moveSearch;
-    activeSearch?.startDeadline();
     await waitForPipelineIdle();
     if (token !== generation || disposed || activeSearch !== moveSearch) return;
     if (timerCamera && captureStopped) {timerReplayStore.closeInput();timerReconstruction.closeInput();}
@@ -474,7 +532,7 @@
     cropPreview = undefined;
   }
   async function editCrop() {
-    if (!uploadedFile || cropLocked || cropLoading || (sourceKind === 'video' && !trimming)) return;
+    if (!uploadedFile || !cropEditable || videoPreviewLoading || cropLoading || (sourceKind === 'video' && trimming && busy)) return;
     const token = generation;
     running = false; seekResume = false; cancelScheduled(); cropLoading = true;
     let frame: SourceFrame | null | undefined;
@@ -498,31 +556,77 @@
     } finally {frame?.bitmap.close(); if (token === generation) cropLoading = false;}
   }
   async function applyCrop(crop: SourceCrop | undefined) {
-    if (!uploadedFile || cropLocked) return;
+    if (!uploadedFile || !cropEditable) return;
     const file = uploadedFile;
     const range = sourceKind === 'video' ? {start: solveStart, end: solveEnd} : undefined;
     closeCrop();
     // Reopen as a new input generation: discard tracking, fitting and cached
     // results from the old crop before any new cropped frame can be admitted.
-    await openFile(file, crop, range);
+    await openFile(file, crop, range, videoSessionId);
   }
-  async function previewTrim(timestamp: number) {
-    const request = ++previewVersion, token = generation, source = fileSource;
-    if (!source || !trimming) return;
+  async function previewTrim(timestamp: number, exact = false) {
+    trimPreviewPending = { timestamp, exact, version: ++previewVersion, token: generation };
+    if (trimPreviewDrawing) return;
+    trimPreviewDrawing = true;
     try {
-      const frame = await source.preview(timestamp);
-      if (!frame) return;
-      try {
-        if (request !== previewVersion || token !== generation || !trimming) return;
-        presenter.presentFrame(stage, presenter.captureFrame(frame.bitmap, inputCrop(frame.bitmap)));
-        position = frame.timestamp; result = undefined;
-      } finally { frame.bitmap.close(); }
-    } catch (cause) { if (token === generation) mediaError = cause instanceof Error ? cause.message : String(cause); }
+      while (trimPreviewPending) {
+        const request = trimPreviewPending, source = fileSource;
+        trimPreviewPending = undefined;
+        if (!source || !trimming || request.token !== generation) continue;
+        const cached = request.exact ? undefined : trimPreviewFrameAt(trimPreviewFrames, request.timestamp);
+        try {
+          const frame = cached
+            ? { bitmap: await createImageBitmap(cached.image), timestamp: cached.timestamp }
+            : await source.preview(request.timestamp);
+          if (!frame) continue;
+          try {
+            if (request.version !== previewVersion || request.token !== generation || !trimming) continue;
+            presenter.presentFrame(stage, presenter.captureFrame(frame.bitmap, inputCrop(frame.bitmap)));
+            position = frame.timestamp; result = undefined;
+          } finally { frame.bitmap.close(); }
+        } catch (cause) {
+          if (request.version === previewVersion && request.token === generation)
+            mediaError = cause instanceof Error ? cause.message : String(cause);
+        }
+      }
+    } finally { trimPreviewDrawing = false; }
   }
-  function changeTrim(edge: "start" | "end", value: number) {
+  function changeTrim(edge: "start" | "end", value: number, exact = false) {
     const range = trimRange({ start: solveStart, end: solveEnd }, edge, value, duration, sourceFps);
     solveStart = range.start; solveEnd = range.end;
-    void previewTrim(edge === "start" ? solveStart : Math.max(solveStart, solveEnd - 1 / (sourceFps || 30)));
+    void previewTrim(edge === "start" ? solveStart : Math.max(solveStart, solveEnd - 1 / (sourceFps || 30)), exact);
+  }
+  function showTrimPreview(token: number) {
+    void previewTrim(solveStart);
+    if (!trimPreviewFrames.length) { void makeThumbnails(token); return; }
+    thumbnails = Array.from({ length: 10 }, (_, index) => {
+      const frame = trimPreviewFrameAt(trimPreviewFrames, duration * (index + 0.5) / 10);
+      return frame ? URL.createObjectURL(frame.image) : "";
+    });
+  }
+  function prepareTrimPreview(file: File, token: number) {
+    if (trimPreviewFrames.length) { showTrimPreview(token); return; }
+    trimPreviewProgress = 0;
+    let worker: Worker | undefined;
+    const finish = (frames: TrimPreviewFrame[] = []) => {
+      if (token !== generation || disposed || trimPreviewWorker !== worker) return;
+      worker?.terminate();
+      trimPreviewWorker = undefined;
+      trimPreviewProgress = undefined;
+      trimPreviewFrames = frames;
+      showTrimPreview(token);
+    };
+    try {
+      worker = new Worker(new URL("./lib/trim-preview.worker.ts", import.meta.url), { type: "module" });
+      trimPreviewWorker = worker;
+      worker.onmessage = ({ data }: MessageEvent<TrimPreviewMessage>) => {
+        if (trimPreviewWorker !== worker || token !== generation) return;
+        if (data.type === "progress") trimPreviewProgress = data.fraction;
+        else finish(data.type === "ready" ? data.frames : undefined);
+      };
+      worker.onerror = () => finish();
+      worker.postMessage({ file, duration });
+    } catch { finish(); }
   }
   async function makeThumbnails(token: number) {
     const source = fileSource; if (!source) return;
@@ -541,15 +645,20 @@
     }
   }
   async function beginReconstruction() {
-    if (!fileSource || !trimming || status !== "ready" || cropPreview || cropLoading) return;
+    if (!fileSource || !trimming || videoPreviewLoading || busy || status !== "ready" || cropPreview || cropLoading) return;
     if (searchEnabled && !initialScramble.trim()) { searchError = "Enter the initial scramble."; return; }
-    cropLocked = true;
+    const retryingCancelled = videoReconstructionCancelled;
     const token = generation; mediaError = ""; previewVersion++; busy = true;
+    reconstructionStartedAt = performance.now();
+    reconstructionElapsed = 0;
     try {
       fileSource.seek(solveStart); const frame = await fileSource.next();
       if (!frame) throw new Error("There are no video frames in this solve range.");
       if (token !== generation || disposed) { frame.bitmap.close(); return; }
       if (frame.timestamp >= solveEnd) { frame.bitmap.close(); throw new Error("There are no video frames in this solve range."); }
+      if (retryingCancelled && uploadedFile) recording.setSourceFile(token, uploadedFile);
+      videoReconstructionCancelled = false;
+      videoReconstructionStalled = false;
       searchOriginTimestamp = frame.timestamp; startMoveSearch();
       // Existing completed fits can be prepared immediately, even while the
       // viewer has not yet presented those cached frames again.
@@ -566,12 +675,70 @@
       admitFrame(frame);
     } catch (cause) { if (token === generation) { markIdle(); mediaError = cause instanceof Error ? cause.message : String(cause); } }
   }
+  function cancelVideoReconstruction(keepPartial = false) {
+    if (sourceKind !== "video" || trimming || reconstructionComplete) return;
+    const runId = activeRunId;
+    if (runId) {
+      const reason = keepPartial ? "Reconstruction stopped after 20 seconds without progress" : "Reconstruction cancelled";
+      recording.saveError(runId, reason, moveSearch?.actions ?? []);
+      void persistDiagnostics(runId);
+    }
+    activeRunId = undefined;
+    generation++;
+    seekVersion++;
+    previewVersion++;
+    running = false;
+    seeking = false;
+    seekResume = false;
+    refreshPending = false;
+    cancelScheduled();
+    trimming = !keepPartial;
+    videoReconstructionCancelled = !keepPartial;
+    videoReconstructionStalled = keepPartial;
+    videoInputComplete = keepPartial;
+    fileEnded = keepPartial;
+    resetTracking = true;
+    resetPose = true;
+    moveSearch?.dispose();
+    poseFitter?.dispose();
+    poseFitter = undefined;
+    poseFitting = false;
+    completionQueue.clear();
+    if (!keepPartial) {
+      moveSearch = undefined;
+      searchResult = undefined;
+      searchError = "";
+      // Manual cancellation starts a fresh solve from setup.
+      videoResults.clear();
+      cachedVideoFrames = 0;
+      viewingSavedResult = false;
+      fileSource?.seek(solveStart);
+    }
+
+    const inFlight = currentFrame;
+    if (inFlight) {
+      currentFrame = undefined;
+      presenter.releaseFrame(inFlight.snapshot);
+      worker?.terminate();
+      worker = undefined;
+    }
+    markIdle();
+    if (inFlight) void loadModel();
+    if (!keepPartial) void previewTrim(solveStart);
+  }
   async function editSolveRange() {
     if (!reconstructionComplete) return;
     closeVideoExport();
     running = false; cancelScheduled(); await waitForPipelineIdle();
     moveSearch?.dispose(); moveSearch = undefined; searchResult = undefined; searchError = "";
-    trimming = true; videoInputComplete = false; await previewTrim(solveStart);
+    if (videoReconstructionStalled) {
+      // These cached fits belonged to the stopped source generation.
+      videoResults.clear();
+      cachedVideoFrames = 0;
+      viewingSavedResult = false;
+      if (uploadedFile) recording.setSourceFile(generation, uploadedFile);
+    }
+    trimming = true; videoReconstructionStalled = false; videoInputComplete = false; await previewTrim(solveStart);
   }
   function send(message: WorkerRequest, transfer: Transferable[] = []) {
     worker?.postMessage(message, transfer);
@@ -857,7 +1024,8 @@
 
   function stopSource() {
     closeVideoExport();projectedView=[0,0,0,1];
-    closeCrop(); uploadedFile = undefined; sourceCrop = undefined; cropLocked = false; cropLoading = false;
+    closeCrop(); uploadedFile = undefined; sourceCrop = undefined; cropLoading = false;
+    videoSessionId = undefined; videoStorageError = "";
     timerCaptureGate.clear();timerCapturePhase='idle';
     timerReplayStore.closeInput();
     timerReconstruction.closeInput('Camera disconnected before the complete solve window was processed');
@@ -884,9 +1052,17 @@
     stream = undefined;
     fileSource?.close();
     fileSource = undefined;
+    trimPreviewWorker?.terminate();
+    trimPreviewWorker = undefined;
+    trimPreviewFrames = [];
+    trimPreviewPending = undefined;
+    openingVideo = false;
+    trimPreviewProgress = undefined;
     videoResults.clear(); cachedVideoFrames = 0; viewingSavedResult = false;
     presentedTimestamp=0;requestedReviewTimestamp=undefined;reviewInProgress=false;
     videoInputComplete = false;
+    videoReconstructionCancelled = false;
+    videoReconstructionStalled = false;
     reviewInitialized = false;
     trimming = false; solveStart = 0; solveEnd = 0; previewVersion++; searchOriginTimestamp = 0;
     thumbnails.forEach(url => URL.revokeObjectURL(url)); thumbnails = [];
@@ -997,8 +1173,29 @@
     }
   }
 
-  async function openFile(file?: File, crop?: SourceCrop, range?: {start: number; end: number}) {
+  async function restoreVideo() {
+    const token = generation;
+    try {
+      const saved = await videoStorage.load();
+      if (!saved || token !== generation || disposed || activeTab !== "detector") return;
+      initialScramble = saved.setup.scramble;
+      await openFile(saved.file, saved.setup.crop, saved.setup.range, saved.id);
+    } catch {
+      if (token === generation && !disposed) videoStorageError = "Could not open the video saved in this browser.";
+    }
+  }
+
+  function clearSource() {
+    const removeVideo = sourceKind === "video";
+    stopSource();
+    if (removeVideo) void videoStorage.clear().catch(() => {
+      if (sourceKind === "none") videoStorageError = "Could not remove the video saved in this browser.";
+    });
+  }
+
+  async function openFile(file?: File, crop?: SourceCrop, range?: SolveRange, sessionId?: string) {
     if (!file) return;
+    const cachedPreview = file === uploadedFile ? trimPreviewFrames : [];
     stopSource();
     uploadedFile = file; sourceCrop = crop;
     mediaError = "";
@@ -1017,11 +1214,16 @@
         if (token !== generation || disposed) return;
         still = image;
         sourceKind = "image";
+        void videoStorage.clear().catch(() => {
+          if (token === generation) videoStorageError = "Could not remove the video saved in this browser.";
+        });
         sourceName = file.name;
         presenter.presentFrame(stage, presenter.captureFrame(image, inputCrop(image)));
         startMoveSearch();
         await inferFrame();
       } else if (file.type.startsWith("video/")) {
+        openingVideo = true;
+        sourceName = file.name;
         const decoded = await openVideoFile(file);
         if (token !== generation || disposed) {
           decoded.close();
@@ -1034,12 +1236,20 @@
         sourceName = file.name;
         solveStart = Math.max(0, Math.min(range?.start ?? 0, duration));
         solveEnd = Math.max(solveStart, Math.min(range?.end ?? duration, duration)); trimming = true;
-        await previewTrim(solveStart); void makeThumbnails(token);
+        const id = sessionId ?? crypto.randomUUID();
+        videoSessionId = id;
+        if (!sessionId) void videoStorage.save(id, file, videoSetup()).catch(() => {
+          if (videoSessionId === id) videoStorageError = "Could not save this video in this browser for refresh.";
+        });
+        trimPreviewFrames = cachedPreview;
+        prepareTrimPreview(file, token);
       } else throw new Error("Choose an image or a video file.");
     } catch (cause) {
       if (token === generation)
         mediaError =
           cause instanceof Error ? cause.message : "Unable to read this file.";
+    } finally {
+      if (token === generation) openingVideo = false;
     }
   }
 
@@ -1091,6 +1301,7 @@
         settings: appliedSettings,
         resetTracking: resetTracking || sourceKind === "image",
         preserveAlpha: sourceKind === "image",
+        useGroupedStickers: true,
       },
       [bitmap],
     );
@@ -1455,6 +1666,7 @@
   }
   function cleanup() {
     closeCrop();
+    reconstructionStartedAt = undefined;
     timerReconstruction.cancel('Page closed before reconstruction finished');
     timerReplayStore.clear();timerReplayCache.clear();latestTimerReplay=undefined;
     timerCaptureGate.clear();
@@ -1465,6 +1677,7 @@
     capture?.stop();
     cameraQueue.clear();
     fileSource?.close();
+    trimPreviewWorker?.terminate();
     worker?.terminate();
     diagnosticsWorker?.terminate();diagnosticResponse?.resolve();diagnosticResponse=undefined;
     poseFitter?.dispose();
@@ -1475,6 +1688,7 @@
   }
   onMount(() => {
     void loadModel();
+    if (activeTab === "detector") void restoreVideo();
     return cleanup;
   });
 </script>
@@ -1510,8 +1724,12 @@
       {#if activeTab === 'detector'}<p class="local-processing-note">Everything runs locally on your device.</p>{/if}
       <section class="viewer" aria-label="Detection viewer">
         {#if sourceKind === 'video' && !trimming}
-          <div class="reconstruction-status" class:failed={!!searchError || searchResult?.status === 'exhausted' || searchResult?.status === 'state_limit'} role="status" aria-live="polite">
-            {#if searchError || searchResult?.status === 'exhausted' || searchResult?.status === 'state_limit'}
+          <div class="reconstruction-status" class:failed={videoReconstructionStalled || !!searchError || searchResult?.status === 'exhausted' || searchResult?.status === 'state_limit'} role="status" aria-live="polite">
+            {#if videoReconstructionStalled}
+              <strong>{searchResult?.steps.length ? "Partial reconstruction" : "Reconstruction stopped"}</strong>
+              <span>No progress for 20 seconds.</span>
+              {#if !searchResult?.steps.length}<span>No moves recovered.</span>{/if}
+            {:else if searchError || searchResult?.status === 'exhausted' || searchResult?.status === 'state_limit'}
               <strong>Reconstruction failed</strong>
               <span>{searchError || (searchResult?.status === 'state_limit' ? 'Search limit reached.' : 'No full reconstruction found.')}</span>
               <span>Partial reconstruction{searchResult?.steps.length ? ' retained.' : ' · No moves recovered.'}</span>
@@ -1547,7 +1765,7 @@
           {#if sourceKind==='camera'&&timerCamera}
             <video bind:this={cameraPreview} hidden={!showCameraPreview} autoplay muted playsinline aria-label="Camera preview"></video>
           {/if}
-          {#if sourceKind === "none"}
+          {#if sourceKind === "none" && !videoPreviewLoading}
             <div class="empty-state">
               {#if activeTab === 'timer'}
                 <button class="primary" onclick={camera} disabled={status !== "ready"}>Connect camera</button>
@@ -1557,10 +1775,20 @@
               {/if}
             </div>
           {/if}
-          {#if status === "loading"}<div class="loading-badge" role="status">
+          {#if videoPreviewLoading}
+            <div class="buffering-overlay">
+              <div class="video-preview-loading">
+                <strong role="status">{trimPreviewProgress === undefined ? "Opening video" : "Preparing video preview"}</strong>
+                <progress aria-label="Video preview preparation" value={trimPreviewProgress}></progress>
+              </div>
+            </div>
+          {:else if status === "loading"}<div class="loading-badge" role="status">
               <span class="spinner"></span>{loadingText}
             </div>{/if}
-          {#if sourceKind === 'video' && !trimming && !reconstructionComplete || timerBuffering}
+          {#if videoReconstructing}
+            <div class="buffering-overlay reconstruction-spinner" aria-hidden="true"><span class="spinner"></span></div>
+          {/if}
+          {#if timerBuffering}
             <div class="buffering-overlay" role="status" aria-label="Reconstructing">
               <span class="spinner"></span><span>Allowing up to 30 seconds to find a solution…</span>
             </div>
@@ -1577,13 +1805,20 @@
             sourceFrame={result?.fittedPose?.sourceFrame??Math.round(presentedTimestamp*sourceFps)} />
         {/if}
         </div>
+        {#if videoReconstructing}
+          <div class="reconstruction-meter">
+            <progress aria-label="Reconstruction progress" max={reconstructionDuration} value={reconstructionCoverage}></progress>
+            <span class="reconstruction-percent" aria-hidden="true">{Math.floor(100 * reconstructionCoverage / reconstructionDuration)}%</span>
+            <span class="reconstruction-clock" role="timer" aria-label="Elapsed reconstruction time">Elapsed <strong>{reconstructionClock}</strong></span>
+          </div>
+        {/if}
         {#if sourceKind !== "none"}<div class="transport">
           <div class="transport-actions">
             {#if activeTab === 'detector'}<button class="small" onclick={() => fileInput.click()}>Upload file</button>{/if}
             {#if activeTab === 'detector' && (sourceKind === 'image' || sourceKind === 'video')}
-              <button class="small" onclick={editCrop} disabled={cropLocked || cropLoading}
-                title={cropLocked ? 'The crop is locked once reconstruction starts.' : 'Select the area sent to the detector'}>
-                {cropLoading ? 'Loading crop…' : cropLocked ? 'Crop locked' : `Crop ${sourceKind}`}
+              <button class="small" onclick={editCrop} disabled={!cropEditable || videoPreviewLoading || cropLoading}
+                title="Select the area sent to the detector">
+                {cropLoading ? 'Loading crop…' : `Crop ${sourceKind}`}
               </button>
             {/if}
             {#if sourceKind === "video" && reconstructionComplete && !trimming}
@@ -1598,7 +1833,10 @@
                 title={cubeSolved?'Export footage and reconstruction as a video':'Finish a full reconstruction to export a video'}
                 onclick={()=>{running=false;cancelScheduled();if(exportOpen)closeVideoExport();else exportOpen=true;}}>Export video</button>
             {/if}
-            <button class="small subtle" onclick={stopSource} disabled={timerBusy}>{timerCamera ? 'Disconnect camera' : 'Clear'}</button>
+            {#if videoReconstructing}
+              <button class="small" onclick={()=>cancelVideoReconstruction()}>Cancel reconstruction</button>
+            {/if}
+            <button class="small subtle" onclick={clearSource} disabled={timerBusy}>{timerCamera ? 'Disconnect camera' : 'Clear'}</button>
           </div>
         </div>{/if}
         {#if sourceKind === "video" && duration > 0 && reconstructionComplete && !trimming}<div class="scrubber">
@@ -1621,23 +1859,25 @@
             <button class="small" aria-label="Next frame" title="Next frame (→)" disabled={currentReviewIndex>=reviewRows.length-1} onclick={()=>stepReview(1)}>→</button>
             <span class="frame-key-hint">← / → to step</span>
           </div>{/if}
-        {#if sourceKind === "video" && trimming}<section class="solve-setup" aria-label="Solve setup">
+        {#if sourceKind === "video" && trimming}<section class="solve-setup" aria-label="Solve setup" aria-busy={videoPreviewLoading}>
           <div class="trim-heading"><strong>Trim your solve</strong><span>{timecode(solveEnd - solveStart)} selected</span></div>
           <div class="trim-timeline" role="group" aria-label="Solve range">
             <div class="trim-thumbnails">{#each Array(10) as _, index}<div>{#if thumbnails[index]}<img src={thumbnails[index]} alt="" />{/if}</div>{/each}</div>
             <div class="trim-shade" style:left="0" style:width={`${duration ? solveStart / duration * 100 : 0}%`}></div>
             <div class="trim-shade" style:right="0" style:width={`${duration ? (1 - solveEnd / duration) * 100 : 0}%`}></div>
             <div class="trim-selection" style:left={`${duration ? solveStart / duration * 100 : 0}%`} style:right={`${duration ? (1 - solveEnd / duration) * 100 : 0}%`}></div>
-            <input class="trim-handle" type="range" aria-label="Solve start" min="0" max={duration} step={1 / (sourceFps || 30)} value={solveStart} oninput={e => changeTrim("start", Number(e.currentTarget.value))} />
-            <input class="trim-handle trim-end" type="range" aria-label="Solve end" min="0" max={duration} step={1 / (sourceFps || 30)} value={solveEnd} oninput={e => changeTrim("end", Number(e.currentTarget.value))} />
+            <input class="trim-handle" type="range" aria-label="Solve start" min="0" max={duration} step={1 / (sourceFps || 30)} value={solveStart} disabled={videoPreviewLoading} oninput={e => changeTrim("start", Number(e.currentTarget.value))} />
+            <input class="trim-handle trim-end" type="range" aria-label="Solve end" min="0" max={duration} step={1 / (sourceFps || 30)} value={solveEnd} disabled={videoPreviewLoading} oninput={e => changeTrim("end", Number(e.currentTarget.value))} />
           </div>
-          <div class="trim-times"><label>Start <input aria-label="Solve start time (seconds)" type="number" min="0" max={solveEnd} step="0.01" value={solveStart.toFixed(2)} onchange={e => changeTrim("start", Number(e.currentTarget.value))} /></label>
+          <div class="trim-times"><label>Start <input aria-label="Solve start time (seconds)" type="number" min="0" max={solveEnd} step="0.01" value={solveStart.toFixed(2)} disabled={videoPreviewLoading} onchange={e => changeTrim("start", Number(e.currentTarget.value), true)} /></label>
             <span>{timecode(solveStart)} → {timecode(solveEnd)}</span>
-            <label>End <input aria-label="Solve end time (seconds)" type="number" min={solveStart} max={duration} step="0.01" value={solveEnd.toFixed(2)} onchange={e => changeTrim("end", Number(e.currentTarget.value))} /></label></div>
+            <label>End <input aria-label="Solve end time (seconds)" type="number" min={solveStart} max={duration} step="0.01" value={solveEnd.toFixed(2)} disabled={videoPreviewLoading} onchange={e => changeTrim("end", Number(e.currentTarget.value), true)} /></label></div>
           <label class="field-label" for="solve-scramble">Initial scramble</label>
           <input id="solve-scramble" aria-label="Initial scramble" bind:value={initialScramble} placeholder="R U R' U'…" />
-          <div class="trim-actions"><p class="hint">Include a clear cube before the first move.</p>
-            <button class="primary" disabled={status !== "ready" || cropLoading || !!cropPreview || searchEnabled && !initialScramble.trim()} onclick={beginReconstruction}>Reconstruct selected range</button></div>
+          <div class="trim-actions"><p class="hint" role={videoReconstructionCancelled ? "status" : undefined}>
+              {videoReconstructionCancelled ? "Reconstruction cancelled. The selected range is ready to retry." : "Include a clear cube before the first move."}
+            </p>
+            <button class="primary" disabled={status !== "ready" || videoPreviewLoading || cropLoading || !!cropPreview || searchEnabled && !initialScramble.trim()} onclick={beginReconstruction}>Reconstruct selected range</button></div>
         </section>{/if}
         <div class="viewer-statusbar">
           <span class="fps" aria-label="Frames per second">{(sourceKind === 'camera' && timerCapturePhase === 'idle' ? captureFps : fps)?.toFixed(1) || '0.0'} FPS</span>
@@ -1647,6 +1887,7 @@
           </div>
         </div>
         {#if mediaError}<div class="error" role="alert">{mediaError}</div>{/if}
+        {#if videoStorageError}<div class="error" role="status">{videoStorageError}</div>{/if}
         {#if status === "error"}<div class="error" role="alert">
             <p>{error}</p>
             <button class="small" onclick={loadModel}>Reload detector</button>

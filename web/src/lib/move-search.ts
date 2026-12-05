@@ -1,9 +1,10 @@
 import type { FrameResult } from "./detector";
 import type { FittedPose } from "./pose-types";
-import { RECONSTRUCTION_TIMEOUT_MS, type MoveSearchConfig, type MoveSearchResult } from "./move-search-types";
+import type { MoveSearchConfig, MoveSearchResult } from "./move-search-types";
 import {videoFrameIdentity} from '../../../pose-fitter/runtime/reconstruction-policy.mjs';
 import type {SearchAction} from '../../../pose-fitter/runtime/incremental-search.mjs';
 import {ParallelMoveSearch} from './parallel-move-search';
+import {searchColorWeights} from './sticker-groups';
 const COLORS=["corner","corner-edge","corner-edge-center","white","yellow","orange","red","blue","green"];
 
 /** Frame sequence is assigned on admission, before fitting promises finish.
@@ -14,8 +15,6 @@ export class MoveSearch {
   private lastSourceFrame=-Infinity;
   private pending=new Set<Promise<void>>();private closed=false;private ended=false;private endRequested=false;
   private solutionFound=false;
-  private deadline:ReturnType<typeof setTimeout>|undefined;
-  private terminal=false;
   get solved(){return this.solutionFound;}
   constructor(baseUrl:string,readonly config:MoveSearchConfig,onResult:(value:MoveSearchResult,ended:boolean)=>void,onError:(message:string)=>void,private video=false){
     this.onError=onError;
@@ -23,9 +22,6 @@ export class MoveSearch {
     this.worker.onmessage=({data})=>{
       if(this.closed)return;
       if(data.type==="result"){
-        if(["solved","already_solved","exhausted","state_limit"].includes(data.result.status)){
-          this.terminal=true;clearTimeout(this.deadline);this.deadline=undefined;
-        }
         if(data.result.status==="solved"||data.result.status==="already_solved")this.solutionFound=true;
         if(this.config.diagnostics!==false)this.actions.push(...(data.actions??[]));onResult(data.result,!!data.ended);
       }
@@ -49,7 +45,7 @@ export class MoveSearch {
       let landmarkCount=0;const colors:string[]=[];
       for(const point of frame.detections){if(point.classId<3)landmarkCount++;else colors.push(COLORS[point.classId]);}
       this.worker.postMessage({type:"frame",frame:{sequence,frame:sourceFrame,bank:pose.bank,
-        landmark_count:landmarkCount,colors,
+        landmark_count:landmarkCount,colors,color_weights:searchColorWeights(frame.detections),
         flagged:pose.pose_flag_reason===undefined?undefined:pose.pose_flag_reason!==null,
         geometry_flagged:pose.pose_geometry_flag_reason===undefined?undefined:pose.pose_geometry_flag_reason!==null}});
     }).catch(cause=>{
@@ -59,15 +55,7 @@ export class MoveSearch {
   }
   async end(){
     if(this.closed||this.ended)return;this.endRequested=true;
-    this.startDeadline();
     if(!this.solutionFound)await Promise.all([...this.pending]);this.maybeEnd();
-  }
-  startDeadline(){
-    // Keep the deadline on the UI thread so a blocked worker or fitting promise
-    // cannot prevent termination. Repeated closure attempts keep the same limit.
-    if(this.video&&!this.closed&&!this.terminal&&this.deadline===undefined)this.deadline=setTimeout(()=>{
-      this.dispose();this.onError("Reconstruction timed out after 30 seconds");
-    },RECONSTRUCTION_TIMEOUT_MS);
   }
   private maybeEnd(){
     if(!this.closed&&!this.ended&&this.endRequested&&
@@ -75,7 +63,7 @@ export class MoveSearch {
       this.ended=true;this.worker.postMessage({type:"end"});
     }
   }
-  dispose(){clearTimeout(this.deadline);this.deadline=undefined;this.closed=true;this.worker.terminate();}
+  dispose(){this.closed=true;this.worker.terminate();}
   pause(){if(!this.closed)this.worker.postMessage({type:'pause'});}
   resume(){if(!this.closed)this.worker.postMessage({type:'resume'});}
   setPacing(delayMs:number){if(!this.closed)this.worker.postMessage({type:'pace',delayMs});}

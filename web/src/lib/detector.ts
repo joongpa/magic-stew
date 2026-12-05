@@ -75,6 +75,8 @@ export interface Detection {
   localY?: number;
   box: Box;
   landmarkScores?: number[];
+  /** Normalized grouped sticker class scores, in pose-model sticker class order. */
+  colorWeights?: number[];
 }
 export interface StickerProposal extends Detection {
   colorScores: number[];
@@ -121,7 +123,7 @@ export interface FrameResult {
   poseMs: number | null;
   cube: CubeBox | null;
   roi: Box | null;
-  roiSource: "detector" | "tracker" | "none";
+  roiSource: "detector" | "tracker" | "manual" | "none";
   trackingLost: boolean;
   totalMs: number;
   profile: FrameProfile;
@@ -143,9 +145,17 @@ export type WorkerRequest =
       crop?: import('./source-crop').PixelCrop;
       settings: Settings;
       resetTracking: boolean;
+      excludedCubeBoxes?: Box[];
+      /** Square region in input pixels for an isolated pose-only run. */
+      manualRoi?: Box;
+      /** Process an extra review frame without advancing the sequential ROI. */
+      preserveTracking?: boolean;
+      /** Update the ROI without collecting display detections for this frame. */
+      trackingOnly?: boolean;
       /** Preserve the existing canvas alpha conversion for still images. */
       preserveAlpha?: boolean;
       inspectPose?: boolean;
+      useGroupedStickers?: boolean;
     };
 export type WorkerResponse =
   | { type: "progress"; fraction: number; stage: string }
@@ -257,6 +267,7 @@ export function decodePose(
   manifest: ModelManifest,
   settings: Settings,
   inspectPose = false,
+  collectStickerWeights = inspectPose,
 ): { detections: Detection[]; stickerProposals?: StickerProposal[]; stickerEvidence?: StickerProposal[] } {
   const classCount = manifest.classes.length;
   if (
@@ -280,7 +291,7 @@ export function decodePose(
     }
     const score = at(4 + classId, i);
     if (!Number.isFinite(score)) continue;
-    const sticker = inspectPose && classId >= 3 && score > 0;
+    const sticker = collectStickerWeights && classId >= 3 && score > 0;
     if (score <= detectionFloor && !sticker) continue;
     const cx = at(0, i),
       cy = at(1, i),
@@ -391,12 +402,27 @@ export function decodePose(
       Math.fround(pointY(d.box[3]) + t.cropY),
     ] as Box,
   });
-  const detections = kept.filter(eligible).map(toSource);
-  if (!inspectPose) return { detections };
+  const detections = kept.filter(eligible).map(detection => {
+    if (inspectPose || !detection.colorScores) return toSource(detection);
+    const { colorScores: _, ...point } = detection;
+    return toSource(point);
+  });
+  if (!collectStickerWeights) return { detections };
   const stickerProposals = candidates
     .filter((d): d is StickerProposal => d.colorScores !== undefined && eligible(d))
     .map(toSource);
   return { detections, stickerProposals, stickerEvidence: stickerEvidence.map(toSource) };
+}
+
+function overlapsRejectedCube(box: Box, rejected: Box) {
+  const centerX = (box[0] + box[2]) / 2;
+  const centerY = (box[1] + box[3]) / 2;
+  if (centerX >= rejected[0] && centerX <= rejected[2] && centerY >= rejected[1] && centerY <= rejected[3]) return true;
+  const overlapWidth = Math.max(0, Math.min(box[2], rejected[2]) - Math.max(box[0], rejected[0]));
+  const overlapHeight = Math.max(0, Math.min(box[3], rejected[3]) - Math.max(box[1], rejected[1]));
+  const intersection = overlapWidth * overlapHeight;
+  const union = (box[2] - box[0]) * (box[3] - box[1]) + (rejected[2] - rejected[0]) * (rejected[3] - rejected[1]) - intersection;
+  return intersection > 0.35 * union;
 }
 
 /** Full-frame cube acquisition: take the highest-scoring cube above its own threshold.
@@ -407,6 +433,7 @@ export function decodeCube(
   dims: readonly number[],
   t: Transform,
   threshold: number,
+  excluded: readonly Box[] = [],
 ): CubeBox | null {
   if (
     dims.length !== 3 ||
@@ -457,7 +484,8 @@ export function decodeCube(
       clipX(Math.fround(x + Math.fround(w / 2))),
       clipY(Math.fround(y + Math.fround(h / 2))),
     ];
-    if (box[2] > box[0] && box[3] > box[1]) best = { score, box };
+    if (box[2] > box[0] && box[3] > box[1] && !excluded.some(rejected => overlapsRejectedCube(box, rejected)))
+      best = { score, box };
   }
   return best;
 }
@@ -480,6 +508,14 @@ export class RoiTracker {
   roi: Box | null = null;
   cube: CubeBox | null = null;
   private baseSide = 0;
+
+  copy() {
+    const copy = new RoiTracker();
+    copy.roi = this.roi;
+    copy.cube = this.cube;
+    copy.baseSide = this.baseSide;
+    return copy;
+  }
 
   reset() {
     this.roi = null;

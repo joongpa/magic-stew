@@ -72,3 +72,19 @@ test('failed fitting frames and unlinked image records are retained without inve
   assert.equal(capture.frames[1].timestampSeconds,1.123456);
   assert.equal(capture.frames[1].result.fittedPose,undefined);
 });
+
+test('diagnostic exports retain historical video deadlines alongside timer runs', () => {
+  const { recording } = setup();
+  const raw = recording.toJSON();
+  const video = raw.runs[0];
+  video.metadata.reconstructionTimeoutMs = 300_000;
+  assert.equal(compactDetectionCapture(raw).reconstructionTimeoutMs, 300_000);
+
+  const timer = { ...video, id: "timer", metadata: { ...video.metadata, reconstructionTimeoutMs: 30_000 } };
+  const mixed = compactDetectionCapture({ ...raw, runs: [video, timer] });
+  assert.equal(mixed.reconstructionTimeoutMs, undefined);
+  assert.deepEqual(mixed.runs.map(run => run.metadata.reconstructionTimeoutMs), [300_000, 30_000]);
+  video.metadata.reconstructionTimeoutMs = null;
+  assert.equal(compactDetectionCapture(raw).reconstructionTimeoutMs, null);
+  assert.equal(compactDetectionCapture({ ...raw, runs: [video, timer] }).reconstructionTimeoutMs, undefined);
+});

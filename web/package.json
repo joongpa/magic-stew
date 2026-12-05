@@ -17,6 +17,7 @@
   },
   "dependencies": {
     "cubing": "^0.66.1",
+    "fflate": "^0.8.3",
     "mediabunny": "^1.66.0",
     "onnxruntime-web": "1.23.2",
     "svelte": "^5.43.6"

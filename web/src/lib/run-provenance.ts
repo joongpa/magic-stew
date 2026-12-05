@@ -5,6 +5,7 @@ export interface RunMetadata {
   policyVersion:number;appOrigin:string;poseWorkers:number;admissionCapacity:number;
   detector:{poseSize:number;backend:string;preprocessing:string;settings:Settings;
     models?:{pose:{file:string;size:number;bytes:number;sha256:string};bbox:{file:string;size:number;bytes:number;sha256:string}}};
+  reconstructionTimeoutMs?:number|null;
   source?:{name:string;bytes:number;lastModified:number;sha256?:string};
   fingerprints?:{scheduler:string;policy:string;searchDriver:string;frameAdapter:string;colors:string};
   timer?:{solveId:string;startClockMs:number;cameraClockOriginMs:number};

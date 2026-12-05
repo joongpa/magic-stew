@@ -1,7 +1,7 @@
 import { paddedPixels, posePixels, resizeLinear } from "./preprocess";
 import type * as Ort from "onnxruntime-web";
 import { wasmThreadCount } from "./runtime-config";
-import { groupStickerProposals } from "./sticker-groups";
+import { groupStickerProposals, withStickerPoints } from "./sticker-groups";
 let ort: typeof import("onnxruntime-web");
 import {
   decode,
@@ -13,6 +13,7 @@ import {
   roiTransform,
 } from "./detector";
 import type {
+  Box,
   FrameResult,
   StageTimings,
   FrameProfile,
@@ -240,6 +241,17 @@ async function runStage(
   return { data: resultData!, dims: dims!, ms: profile.inferenceMs, profile };
 }
 
+function maskCubeBoxes(bitmap: ImageBitmap, boxes: Box[]) {
+  const canvas = new OffscreenCanvas(bitmap.width, bitmap.height);
+  const context = canvas.getContext("2d")!;
+  context.drawImage(bitmap, 0, 0);
+  context.fillStyle = "#727272";
+  for (const [left, top, right, bottom] of boxes) {
+    context.fillRect(left, top, right - left, bottom - top);
+  }
+  return canvas.transferToImageBitmap();
+}
+
 scope.onmessage = async ({ data }) => {
   try {
     if (data.type === "init") {
@@ -297,14 +309,27 @@ scope.onmessage = async ({ data }) => {
     const { bitmap, settings } = data;
     const width = bitmap.width,
       height = bitmap.height;
-    if (data.resetTracking || width !== frameWidth || height !== frameHeight)
-      tracker.reset();
-    frameWidth = width;
-    frameHeight = height;
-    let roiSource: FrameResult["roiSource"] = tracker.roi ? "tracker" : "none";
+    const excluded = data.excludedCubeBoxes ?? [];
+    const manualRoi = data.manualRoi;
+    if (manualRoi) {
+      const [left, top, right, bottom] = manualRoi;
+      const side = right - left;
+      if (!manualRoi.every(Number.isInteger) || left < 0 || top < 0 ||
+          right > width || bottom > height || side < 1 || side !== bottom - top) {
+        throw new Error("The manual pose ROI must be a square inside the source frame.");
+      }
+    }
+    const frameTracker = manualRoi ? new RoiTracker() : data.preserveTracking ? tracker.copy() : tracker;
+    if (data.resetTracking || excluded.length || width !== frameWidth || height !== frameHeight)
+      frameTracker.reset();
+    if (!manualRoi && !data.preserveTracking) {
+      frameWidth = width;
+      frameHeight = height;
+    }
+    let roiSource: FrameResult["roiSource"] = manualRoi ? "manual" : frameTracker.roi ? "tracker" : "none";
     let bboxMs: number | null = null;
     // The full-frame detector runs only to acquire/reacquire, never on a healthy tracked frame.
-    if (!tracker.roi) {
+    if (!manualRoi && !frameTracker.roi) {
       const t = letterbox(
         width,
         height,
@@ -312,7 +337,8 @@ scope.onmessage = async ({ data }) => {
         false,
         manifest.bbox.rect ? manifest.bbox.stride : 0,
       );
-      const output = await runStage(bbox, bitmap, t, data.preserveAlpha);
+      const masked = excluded.length ? maskCubeBoxes(bitmap, excluded) : undefined;
+      const output = await runStage(bbox, masked ?? bitmap, t, data.preserveAlpha).finally(() => masked?.close());
       bboxMs = output.ms;
       profile.bbox = output.profile;
       const decodeStart = performance.now();
@@ -321,17 +347,16 @@ scope.onmessage = async ({ data }) => {
         output.dims,
         t,
         settings.bboxThreshold,
+        excluded,
       );
       if (cube) {
-        tracker.initialize(cube, width, height, settings.roiPadding);
+        frameTracker.initialize(cube, width, height, settings.roiPadding);
         roiSource = "detector";
       }
       profile.bboxDecodeMs = performance.now() - decodeStart;
     }
-    const roi = tracker.roi
-      ? ([...tracker.roi] as [number, number, number, number])
-      : null;
-    const cube = tracker.cube;
+    const roi: Box | null = manualRoi ?? (frameTracker.roi ? [...frameTracker.roi] : null);
+    const cube = frameTracker.cube;
     const transform = roi
       ? roiTransform(width, height, pose.variant.size, roi)
       : letterbox(width, height, pose.variant.size, false);
@@ -350,38 +375,33 @@ scope.onmessage = async ({ data }) => {
       poseMs = output.ms;
       profile.pose = output.profile;
       let postStart = performance.now();
-      const decoded = decodePose(
-        output.data,
-        output.dims,
-        transform,
-        manifest,
-        settings,
-        data.inspectPose,
-      );
-      ({ detections, stickerProposals } = decoded);
+      const decoded = data.trackingOnly ? undefined :
+        decodePose(output.data, output.dims, transform, manifest, settings, data.inspectPose,
+          data.inspectPose || data.useGroupedStickers);
+      if (decoded) ({ detections, stickerProposals } = decoded);
+      if (stickerProposals && decoded?.stickerEvidence) {
+        stickerGroups = groupStickerProposals(stickerProposals, decoded.stickerEvidence);
+        if (data.useGroupedStickers) detections = withStickerPoints(detections, stickerGroups);
+      }
       profile.poseDecodeMs = performance.now() - postStart;
       postStart = performance.now();
-      // Renderer tracking has its own presence filter, separate from display filtering.
-      const trackingPoints = decode(
-        output.data,
-        output.dims,
-        transform,
-        manifest,
-        { ...settings, presenceThreshold: manifest.tracking.presenceThreshold },
-      );
-      profile.trackingDecodeMs = performance.now() - postStart;
-      postStart = performance.now();
-      tracker.observe(
-        trackingPoints,
-        width,
-        height,
-        manifest.tracking.gain,
-        manifest.tracking.padding,
-      );
-      profile.roiUpdateMs = performance.now() - postStart;
-      trackingLost = tracker.roi === null;
-      if (stickerProposals && decoded.stickerEvidence) {
-        stickerGroups = groupStickerProposals(stickerProposals, decoded.stickerEvidence);
+      if (!manualRoi) {
+        // Tracking uses baseline points, with its own keypoint-presence floor.
+        const presenceThreshold = manifest.tracking.presenceThreshold;
+        const trackingPoints = decoded && !data.inspectPose && settings.presenceThreshold === presenceThreshold
+          ? decoded.detections
+          : decode(output.data, output.dims, transform, manifest, { ...settings, presenceThreshold });
+        profile.trackingDecodeMs = performance.now() - postStart;
+        postStart = performance.now();
+        frameTracker.observe(
+          trackingPoints,
+          width,
+          height,
+          manifest.tracking.gain,
+          manifest.tracking.padding,
+        );
+        profile.roiUpdateMs = performance.now() - postStart;
+        trackingLost = frameTracker.roi === null;
       }
     }
     const totalMs = performance.now() - start;
@@ -413,7 +433,7 @@ scope.onmessage = async ({ data }) => {
         inputCrop,
         detectorHashes:{pose:pose.identity.sha256,bbox:bbox.identity.sha256},
         detections,
-        ...(stickerProposals && { stickerProposals, stickerGroups }),
+        ...(data.inspectPose && stickerProposals && { stickerProposals, stickerGroups }),
         transform,
         cube,
         roi,

@@ -2,7 +2,9 @@
   import { onDestroy, onMount } from "svelte";
   import { openVideoFile, type VideoFileSource } from "../lib/frame-stream";
   import type { Detection, FrameResult, ModelManifest } from "../lib/detector";
-  import type { StickerGroup } from "../lib/sticker-groups";
+  import SourceCropper from "../lib/SourceCropper.svelte";
+  import { cropPixels, type SourceCrop } from "../lib/source-crop";
+  import { withStickerPoints, type StickerGroup } from "../lib/sticker-groups";
   import { detectorClient } from "./session";
 
   // RGB equivalents of the Blender generator's BGR keypoint-mask palettes.
@@ -11,9 +13,9 @@
   type Point = Detection & Partial<Pick<StickerGroup, "colorScores" | "colorWeights" | "proposalCount" | "belowGateCount">>;
   type Position = { x: number; y: number };
   type NativePinchEvent = Event & { scale: number; clientX: number; clientY: number };
-  type Inspection = Pick<FrameResult, "detections" | "stickerProposals" | "cube" | "roi"> & { groups: Point[] };
+  type Inspection = Pick<FrameResult, "detections" | "stickerProposals" | "cube" | "roi" | "inputCrop"> & { groups: Point[] };
   const modes: { id: Mode; label: string }[] = [
-    { id: "baseline", label: "Web app NMS" }, { id: "grouped", label: "Grouped stickers" },
+    { id: "baseline", label: "Class-aware NMS" }, { id: "grouped", label: "Grouped stickers" },
     { id: "raw", label: "Raw stickers" },
   ];
 
@@ -26,7 +28,11 @@
   let processed = $state(0);
   let analyzedUntil = $state(0);
   let complete = $state(false);
-  let status = $state("Choose a clip to load the detectors.");
+  let status = $state("Choose a clip to preview.");
+  let analyzing = $state(false);
+  let sourceCrop = $state<SourceCrop>();
+  let cropLoading = $state(false);
+  let cropPreview = $state<{ url: string; width: number; height: number }>();
   let error = $state("");
   let backend = $state("");
   let manifest = $state<ModelManifest>();
@@ -52,13 +58,16 @@
   let previewing = false;
   let pendingPreview: number | undefined;
   let frames: number[] = [];
-  let detections = new Map<number, Inspection>();
+  const detections = new Map<number, Inspection>();
   const timeKey = (timestamp: number) => Math.round(timestamp * 1e6);
-  const points = $derived.by(() => {
+  const canConfigure = $derived(visibleTime !== undefined && !analyzing && !complete);
+  const selectedCrop = $derived(cropPixels(sourceCrop, dimensions.width, dimensions.height));
+  const overlayCrop = $derived(result?.inputCrop ?? { x: 0, y: 0, ...dimensions });
+  const points = $derived.by((): Point[] => {
     if (!result) return [];
-    if (mode === "baseline") return result.detections as Point[];
+    if (mode === "baseline") return result.detections;
     const stickers = mode === "raw" ? result.stickerProposals ?? [] : result.groups;
-    return [...stickers, ...result.detections.filter(point => point.classId < 3)];
+    return withStickerPoints(result.detections, stickers);
   });
   const stickerCount = $derived(points.reduce((count, point) => count + Number(point.classId >= 3), 0));
   const percent = (score: number) => (score * 100).toFixed(2) + "%";
@@ -277,6 +286,7 @@
   function releaseClip() {
     generation++;
     stop();
+    closeCrop();
     pointers.clear();
     dragging = false;
     nativePinch = undefined;
@@ -287,18 +297,57 @@
     client = undefined;
   }
 
+  function closeCrop() {
+    if (cropPreview) URL.revokeObjectURL(cropPreview.url);
+    cropPreview = undefined;
+  }
+
+  async function editCrop() {
+    if (!canConfigure || cropLoading || cropPreview) return;
+    stop();
+    const token = generation;
+    const { width, height } = canvas;
+    cropLoading = true;
+    error = "";
+    try {
+      const scale = Math.min(1, 1280 / Math.max(width, height));
+      const preview = new OffscreenCanvas(Math.max(1, Math.round(width * scale)), Math.max(1, Math.round(height * scale)));
+      preview.getContext("2d")!.drawImage(canvas, 0, 0, preview.width, preview.height);
+      const blob = await preview.convertToBlob({ type: "image/png" });
+      if (token === generation) cropPreview = { url: URL.createObjectURL(blob), width, height };
+    } catch (cause) {
+      if (token === generation) error = cause instanceof Error ? cause.message : String(cause);
+    } finally {
+      if (token === generation) cropLoading = false;
+    }
+  }
+
+  function applyCrop(crop: SourceCrop | undefined) {
+    sourceCrop = crop;
+    closeCrop();
+  }
+
+  function clearAnalysis() {
+    frames = [];
+    detections.clear();
+    processed = analyzedUntil = 0;
+    result = hovered = undefined;
+  }
+
   async function load(file: File) {
     releaseClip();
     const token = generation;
     fileName = file.name;
-    frames = [];
-    detections = new Map();
+    clearAnalysis();
     sourceFps = 30;
-    duration = position = processed = analyzedUntil = 0;
-    visibleTime = result = hovered = undefined;
+    duration = position = 0;
+    visibleTime = undefined;
     resetView();
+    sourceCrop = undefined;
+    cropLoading = analyzing = false;
     complete = false;
     backend = "";
+    manifest = undefined;
     error = "";
     status = "Opening video…";
     canvas.getContext("2d")?.clearRect(0, 0, canvas.width, canvas.height);
@@ -309,7 +358,24 @@
       duration = clip.duration;
       sourceFps = clip.sourceFps || 30;
       showAt(0);
+      status = "Ready to start analysis";
+    } catch (cause) {
+      if (token === generation) {
+        error = cause instanceof Error ? cause.message : String(cause);
+        status = "Could not open video";
+      }
+    }
+  }
 
+  async function startAnalysis() {
+    const clip = source;
+    if (!clip || !canConfigure || cropLoading || cropPreview) return;
+    const token = generation;
+    const crop = sourceCrop;
+    analyzing = true;
+    error = "";
+    try {
+      clip.seek(0);
       status = "Loading detectors…";
       const detector = detectorClient(message => { if (token === generation) status = message; });
       client = detector;
@@ -320,10 +386,12 @@
       status = "Analyzing frames in order…";
       for (let frame = await clip.next(); frame; frame = await clip.next()) {
         if (token !== generation) { frame.close(); return; }
-        const detected = await detector.detect(frame.bitmap, settings, frames.length === 0);
+        const detected = await detector.detect(frame.bitmap, settings, frames.length === 0, {
+          crop: cropPixels(crop, frame.bitmap.width, frame.bitmap.height),
+        });
         if (token !== generation) return;
-        const { detections: points, stickerProposals, stickerGroups, cube, roi } = detected;
-        const inspection = { detections: points, stickerProposals, cube, roi,
+        const { detections: points, stickerProposals, stickerGroups, cube, roi, inputCrop } = detected;
+        const inspection = { detections: points, stickerProposals, cube, roi, inputCrop,
           groups: stickerGroups ?? [] };
         detections.set(timeKey(frame.timestamp), inspection);
         frames.push(frame.timestamp);
@@ -338,11 +406,13 @@
       }
     } catch (cause) {
       if (token === generation) {
+        clearAnalysis();
         error = cause instanceof Error ? cause.message : String(cause);
         status = "Analysis stopped";
       }
     } finally {
       if (token === generation) {
+        analyzing = false;
         client?.close();
         client = undefined;
       }
@@ -404,27 +474,41 @@
           class:empty={visibleTime === undefined}>
           <div class="view" style:--zoom={zoom} style:--pan-x={pan.x + "px"} style:--pan-y={pan.y + "px"}>
             <canvas bind:this={canvas} aria-label="Video frame"></canvas>
-            {#if showBoxes && result}
-              {#each [result.roi, result.cube?.box] as box, index}
-                {#if box}
-                  <div class="box" class:cube-box={index === 1} style:left={box[0] / dimensions.width * 100 + "%"}
-                    style:top={box[1] / dimensions.height * 100 + "%"} style:width={(box[2] - box[0]) / dimensions.width * 100 + "%"}
-                    style:height={(box[3] - box[1]) / dimensions.height * 100 + "%"}
-                    aria-hidden="true"></div>
-                {/if}
-              {/each}
+            {#if selectedCrop}
+              <div class="crop-mask" aria-hidden="true">
+                <div style:left={selectedCrop.x / dimensions.width * 100 + "%"}
+                  style:top={selectedCrop.y / dimensions.height * 100 + "%"}
+                  style:width={selectedCrop.width / dimensions.width * 100 + "%"}
+                  style:height={selectedCrop.height / dimensions.height * 100 + "%"}></div>
+              </div>
             {/if}
-            {#each points as point}
-              <button class="marker" class:diamond={point.classId < 3} class:active={hovered === point}
-                style:left={point.x / dimensions.width * 100 + "%"} style:top={point.y / dimensions.height * 100 + "%"}
-                style:--marker-color={palette[point.classId]} aria-label={(manifest?.classes[point.classId] ?? "Detection") + " · " + percent(point.score)}
-                onpointerenter={() => { if (!dragging) hovered = point; }}
-                onpointerleave={() => { if (hovered === point) hovered = undefined; }}
-                onfocus={() => hovered = point} onblur={() => { if (hovered === point) hovered = undefined; }}
-                onclick={() => hovered = point}>
-                <span></span>
-              </button>
-            {/each}
+            <div class="overlays"
+              style:left={overlayCrop.x / dimensions.width * 100 + "%"}
+              style:top={overlayCrop.y / dimensions.height * 100 + "%"}
+              style:width={overlayCrop.width / dimensions.width * 100 + "%"}
+              style:height={overlayCrop.height / dimensions.height * 100 + "%"}>
+              {#if showBoxes && result}
+                {#each [result.roi, result.cube?.box] as box, index}
+                  {#if box}
+                    <div class="box" class:cube-box={index === 1} style:left={box[0] / overlayCrop.width * 100 + "%"}
+                      style:top={box[1] / overlayCrop.height * 100 + "%"} style:width={(box[2] - box[0]) / overlayCrop.width * 100 + "%"}
+                      style:height={(box[3] - box[1]) / overlayCrop.height * 100 + "%"}
+                      aria-hidden="true"></div>
+                  {/if}
+                {/each}
+              {/if}
+              {#each points as point}
+                <button class="marker" class:diamond={point.classId < 3} class:active={hovered === point}
+                  style:left={point.x / overlayCrop.width * 100 + "%"} style:top={point.y / overlayCrop.height * 100 + "%"}
+                  style:--marker-color={palette[point.classId]} aria-label={(manifest?.classes[point.classId] ?? "Detection") + " · " + percent(point.score)}
+                  onpointerenter={() => { if (!dragging) hovered = point; }}
+                  onpointerleave={() => { if (hovered === point) hovered = undefined; }}
+                  onfocus={() => hovered = point} onblur={() => { if (hovered === point) hovered = undefined; }}
+                  onclick={() => hovered = point}>
+                  <span></span>
+                </button>
+              {/each}
+            </div>
           </div>
           {#if visibleTime === undefined}
             <div class="placeholder">
@@ -461,6 +545,18 @@
     </section>
 
     <aside aria-label="Detector controls and point inspector">
+      {#if visibleTime !== undefined}
+        <section class="panel">
+          <h2>Analysis input</h2>
+          <p class="mode-note">{selectedCrop ? selectedCrop.width + " × " + selectedCrop.height + " px crop" : "Full frame"}</p>
+          {#if !complete && !analyzing}
+            <div class="analysis-controls">
+              <button onclick={editCrop} disabled={cropLoading}>{cropLoading ? "Loading crop…" : "Crop video"}</button>
+              <button class="start-analysis" onclick={startAnalysis} disabled={cropLoading}>Start analysis</button>
+            </div>
+          {/if}
+        </section>
+      {/if}
       <section class="panel">
         <h2>Sticker mode</h2>
         <div class="modes" aria-label="Sticker mode">
@@ -469,8 +565,8 @@
           {/each}
         </div>
         <p class="mode-note">
-          {#if mode === "baseline"}The main app’s class-aware suppression.
-          {:else if mode === "grouped"}A 90% proposal admits each sticker. Overlapping proposals below 90% can contribute color evidence.
+          {#if mode === "baseline"}Suppresses overlapping detections within each class.
+          {:else if mode === "grouped"}Main app mode. A 90% proposal admits each sticker. Matching proposals below 90% can contribute color evidence.
           {:else}All qualifying pre-NMS sticker proposals. Landmark suppression still applies.{/if}
         </p>
         <div class="panel-divider"></div>
@@ -480,7 +576,7 @@
         {/if}
         {#if result}
           <div class="counts"><span>{stickerCount} stickers</span><span>{points.length - stickerCount} landmarks</span></div>
-        {:else if visibleTime !== undefined}
+        {:else if analyzing || complete}
           <p class="mode-note">Waiting for analysis of this frame.</p>
         {/if}
       </section>
@@ -494,7 +590,7 @@
           <dl>
             <dt>Pose object/class score</dt><dd>{percent(hovered.score)}</dd>
             <dt>Keypoint presence score</dt><dd>{percent(hovered.presence)}</dd>
-            <dt>Frame coordinates</dt><dd>{hovered.x.toFixed(1)}, {hovered.y.toFixed(1)}</dd>
+            <dt>Frame coordinates</dt><dd>{(hovered.x + overlayCrop.x).toFixed(1)}, {(hovered.y + overlayCrop.y).toFixed(1)}</dd>
             {#if hovered.proposalCount !== undefined}
               <dt>Proposals in group</dt><dd>{hovered.proposalCount}</dd>
               <dt>Below the sticker gate</dt><dd>{hovered.belowGateCount}</dd>
@@ -534,6 +630,12 @@
   {#if error}<p class="error" role="alert">{error}</p>{/if}
 </main>
 
+{#if cropPreview}
+  <SourceCropper {...cropPreview} kind="video" initial={sourceCrop}
+    note="This crop applies to every frame when you start analysis."
+    onapply={applyCrop} oncancel={closeCrop} />
+{/if}
+
 <style>
   :global(*) { box-sizing: border-box; }
   :global(body) { margin: 0; background: #101318; color: #f0f2f5; font: 1rem/1.45 system-ui, sans-serif; color-scheme: dark; }
@@ -561,9 +663,12 @@
   .picture.empty { width: 100%; aspect-ratio: 16 / 9; max-height: 58vh; }
   .view { position: absolute; left: 50%; top: 50%; width: calc(var(--zoom) * 100%); height: calc(var(--zoom) * 100%); transform: translate(calc(-50% + var(--pan-x)), calc(-50% + var(--pan-y))); }
   canvas { display: block; width: 100%; height: 100%; }
+  .crop-mask, .overlays { position: absolute; pointer-events: none; }
+  .crop-mask { inset: 0; overflow: hidden; }
+  .crop-mask div { position: absolute; outline: 1px solid #f7d184; box-shadow: 0 0 0 200vmax #080b10a6; }
   .placeholder { position: absolute; inset: 0; display: grid; place-content: center; justify-items: center; gap: 1rem; padding: 1rem; text-align: center; color: #a9b4c3; }
   .empty-mark { width: 1.7rem; height: 1.7rem; rotate: 45deg; border: 2px solid #86e7d8; border-radius: .2rem; }
-  .marker { position: absolute; display: grid; place-items: center; width: 12px; height: 12px; transform: translate(-50%, -50%); border: 0; padding: 0; border-radius: 50%; background: transparent; }
+  .marker { position: absolute; display: grid; place-items: center; width: 12px; height: 12px; transform: translate(-50%, -50%); border: 0; padding: 0; border-radius: 50%; background: transparent; pointer-events: auto; }
   .marker:hover:not(:disabled), .marker.active { background: #fff4; z-index: 1; }
   .marker span { height: 5px; aspect-ratio: 1; background: var(--marker-color); border-radius: 50%; outline: 1px solid #000; }
   .marker.diamond span { height: 3px; border-radius: 0; rotate: 45deg; }
@@ -585,6 +690,9 @@
   aside { display: grid; gap: 1rem; }
   h2 { font-size: 1rem; margin-bottom: .7rem; }
   .modes { display: flex; flex-wrap: wrap; gap: .4rem; }
+  .analysis-controls { display: flex; flex-wrap: wrap; gap: .4rem; margin-top: .7rem; }
+  .start-analysis { color: #102622; background: #86e7d8; border-color: #86e7d8; }
+  .start-analysis:hover:not(:disabled) { background: #b0f2e8; }
   .modes button { font-size: .875rem; }
   .modes button[aria-pressed="true"] { background: #23453f; border-color: #559b90; color: #bdfff1; }
   .mode-note { color: #a9b4c3; margin-top: .65rem; font-size: .875rem; }
