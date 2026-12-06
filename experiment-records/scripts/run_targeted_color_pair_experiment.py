@@ -20,8 +20,9 @@ import bpy
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 MODEL_SUPPORT_ROOT = REPO_ROOT / "model-support"
-sys.path.insert(0, str(MODEL_SUPPORT_ROOT))
-sys.path.append(str(Path(__file__).resolve().parent))
+EXPERIMENT_SCRIPTS_ROOT = Path(__file__).resolve().parent
+sys.path.insert(0, str(EXPERIMENT_SCRIPTS_ROOT))
+sys.path.append(str(MODEL_SUPPORT_ROOT))
 import apply_blender_cube_moves as generator
 from sticker_palette import STICKER_HSV_RANGES
 from run_pose_failure_experiment import _set_bsdf
@@ -112,7 +113,9 @@ def install_wrappers(direction_offset: int = 0, mechanism_offset: int = 0,
                      direction_step: int = 1,
                      reference_style: bool = False,
                      visible_color_search: bool = False,
-                     targeted_confusion_rate: float = 1.0) -> None:
+                     targeted_confusion_rate: float = 1.0,
+                     generator_module: object | None = None) -> None:
+    generator = generator_module or globals()["generator"]
     original_palette = generator.randomize_sticker_material_gloss
     original_light = generator.randomize_light
     original_scene = generator.randomize_scene
@@ -502,12 +505,13 @@ def main() -> None:
         help="Fraction of images receiving targeted pair appearance changes (0..1).",
     )
     args = parser.parse_args(sys.argv[sys.argv.index("--") + 1:] if "--" in sys.argv else [])
-    if not 0.0 <= args.targeted_confusion_rate <= 1.0:
+    targeted_confusion_rate = args.targeted_confusion_rate
+    if not 0.0 <= targeted_confusion_rate <= 1.0:
         parser.error("--targeted-confusion-rate must be between 0 and 1")
     random.seed(args.seed)
     generator.ACTIVE_RANDOM_SEED = args.seed
     # The bounded current-range behavior is the generator default.
-    install_wrappers(0, 0, False, True, 1, False, False, args.targeted_confusion_rate)
+    install_wrappers(0, 0, False, True, 1, False, False, targeted_confusion_rate)
     deadline = time.monotonic() + args.hours * 3600.0
     batch = 0
     generated = 0
