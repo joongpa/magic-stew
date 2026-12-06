@@ -487,6 +487,9 @@ PALM_GAP_HARD_CASE = "palm_gap"
 # appear in either an ordinary scene or a non-solved hard-case layout.
 HARD_CASE_GLOBAL_PROBABILITY = 0.40
 GLOBAL_SOLVED_CUBE_PROBABILITY = 0.15
+# Shared experiment setting consumed by experiment-records drivers.  The
+# production renderer remains neutral unless an experiment explicitly opts in.
+TARGETED_CONFUSION_RATE = 0.0
 NON_SOLVED_HARD_CASES = (
     SOLID_BACKGROUND_PATCH_HARD_CASE,
     DIAGONAL_CAMERA_ROLL_HARD_CASE,
@@ -10575,6 +10578,12 @@ def cli_args() -> argparse.Namespace:
         help="Render with NVIDIA GPU acceleration; prefer OptiX and fall back to CUDA.",
     )
     parser.add_argument("--seed", type=int)
+    parser.add_argument(
+        "--targeted-confusion-rate",
+        type=float,
+        default=TARGETED_CONFUSION_RATE,
+        help="Experiment-side targeted sticker-confusion incidence (0..1).",
+    )
     parser.add_argument("--scramble-length", type=int, default=DEFAULT_SCRAMBLE_LENGTH)
     parser.add_argument("--width", type=int, choices=(DEFAULT_IMAGE_SIZE,), default=DEFAULT_IMAGE_SIZE)
     parser.add_argument("--height", type=int, choices=(DEFAULT_IMAGE_SIZE,), default=DEFAULT_IMAGE_SIZE)
@@ -10669,11 +10678,14 @@ def cli_args() -> argparse.Namespace:
 
 
 def main() -> None:
-    global ACTIVE_RANDOM_SEED, CUBE_MISALIGNMENT_ENABLED, SCRAMBLES_ENABLED, MIXED_LIGHTING_PROBABILITY
+    global ACTIVE_RANDOM_SEED, CUBE_MISALIGNMENT_ENABLED, SCRAMBLES_ENABLED, MIXED_LIGHTING_PROBABILITY, TARGETED_CONFUSION_RATE
     args = cli_args()
     CUBE_MISALIGNMENT_ENABLED = bool(args.enable_mid_turns)
     SCRAMBLES_ENABLED = not args.no_scrambles
     MIXED_LIGHTING_PROBABILITY = args.mixed_lighting_probability
+    if not 0.0 <= args.targeted_confusion_rate <= 1.0:
+        raise SystemExit("--targeted-confusion-rate must be between 0 and 1")
+    TARGETED_CONFUSION_RATE = args.targeted_confusion_rate
     if args.seed is not None:
         ACTIVE_RANDOM_SEED = args.seed
     else:

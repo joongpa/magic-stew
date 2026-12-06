@@ -39,7 +39,7 @@ import bpy
 from bpy_extras.object_utils import world_to_camera_view
 from mathutils import Matrix, Quaternion, Vector
 
-PROJECT = Path(__file__).resolve().parents[2] / "model-support"
+PROJECT = Path(__file__).resolve().parent
 # Blender does not always add the --python script directory to sys.path.
 if str(PROJECT) not in sys.path:
     sys.path.insert(0, str(PROJECT))
@@ -487,9 +487,6 @@ PALM_GAP_HARD_CASE = "palm_gap"
 # appear in either an ordinary scene or a non-solved hard-case layout.
 HARD_CASE_GLOBAL_PROBABILITY = 0.40
 GLOBAL_SOLVED_CUBE_PROBABILITY = 0.15
-# Experiment entrypoints may use this shared Blender-side setting to decide
-# how often targeted sticker-confusion appearance changes are enabled.
-TARGETED_CONFUSION_RATE = 0.0
 NON_SOLVED_HARD_CASES = (
     SOLID_BACKGROUND_PATCH_HARD_CASE,
     DIAGONAL_CAMERA_ROLL_HARD_CASE,
@@ -10578,12 +10575,6 @@ def cli_args() -> argparse.Namespace:
         help="Render with NVIDIA GPU acceleration; prefer OptiX and fall back to CUDA.",
     )
     parser.add_argument("--seed", type=int)
-    parser.add_argument(
-        "--targeted-confusion-rate",
-        type=float,
-        default=TARGETED_CONFUSION_RATE,
-        help="Experiment-side rate for targeted sticker-confusion appearance changes (0..1).",
-    )
     parser.add_argument("--scramble-length", type=int, default=DEFAULT_SCRAMBLE_LENGTH)
     parser.add_argument("--width", type=int, choices=(DEFAULT_IMAGE_SIZE,), default=DEFAULT_IMAGE_SIZE)
     parser.add_argument("--height", type=int, choices=(DEFAULT_IMAGE_SIZE,), default=DEFAULT_IMAGE_SIZE)
@@ -10678,25 +10669,11 @@ def cli_args() -> argparse.Namespace:
 
 
 def main() -> None:
-    global ACTIVE_RANDOM_SEED, CUBE_MISALIGNMENT_ENABLED, SCRAMBLES_ENABLED, MIXED_LIGHTING_PROBABILITY, TARGETED_CONFUSION_RATE
+    global ACTIVE_RANDOM_SEED, CUBE_MISALIGNMENT_ENABLED, SCRAMBLES_ENABLED, MIXED_LIGHTING_PROBABILITY
     args = cli_args()
     CUBE_MISALIGNMENT_ENABLED = bool(args.enable_mid_turns)
     SCRAMBLES_ENABLED = not args.no_scrambles
     MIXED_LIGHTING_PROBABILITY = args.mixed_lighting_probability
-    if not 0.0 <= args.targeted_confusion_rate <= 1.0:
-        raise SystemExit("--targeted-confusion-rate must be between 0 and 1")
-    TARGETED_CONFUSION_RATE = args.targeted_confusion_rate
-    if TARGETED_CONFUSION_RATE > 0.0:
-        # The experiment-only targeted wrapper is installed into this Blender
-        # generator instance; the production model-support copy is untouched.
-        sys.modules.setdefault("apply_blender_cube_moves", sys.modules[__name__])
-        from run_targeted_color_pair_experiment import install_wrappers
-
-        install_wrappers(
-            current_range_palette=True,
-            targeted_confusion_rate=TARGETED_CONFUSION_RATE,
-            generator_module=sys.modules[__name__],
-        )
     if args.seed is not None:
         ACTIVE_RANDOM_SEED = args.seed
     else:

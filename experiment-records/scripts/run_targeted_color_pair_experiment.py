@@ -21,8 +21,8 @@ import bpy
 REPO_ROOT = Path(__file__).resolve().parents[2]
 MODEL_SUPPORT_ROOT = REPO_ROOT / "model-support"
 EXPERIMENT_SCRIPTS_ROOT = Path(__file__).resolve().parent
-sys.path.insert(0, str(EXPERIMENT_SCRIPTS_ROOT))
-sys.path.append(str(MODEL_SUPPORT_ROOT))
+sys.path.insert(0, str(MODEL_SUPPORT_ROOT))
+sys.path.append(str(EXPERIMENT_SCRIPTS_ROOT))
 import apply_blender_cube_moves as generator
 from sticker_palette import STICKER_HSV_RANGES
 from run_pose_failure_experiment import _set_bsdf
