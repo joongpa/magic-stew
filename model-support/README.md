@@ -48,6 +48,11 @@ blender model-support/synthetic-assets/cube.blend --background \
 
 Output defaults to `model-support/data/synthetic_cube_dataset/`, with `images/`,
 `pose/`, and a class manifest. Use `--output-dir` to change the destination.
+Add `--no-mask-previews` after Blender's `--` to skip annotated PNGs in
+`masks/`. RGB images, YOLO pose labels, and their visibility calculations are
+still generated.
+When resuming a dataset, the generator reads the existing metadata snapshot one
+record at a time so large datasets can be appended without loading the full snapshot.
 
 ## Sticker colors and lighting
 
@@ -228,9 +233,15 @@ sticker boundaries use Blender's scene query. The cache is built once per
 sample and released afterward. Point queries fall back to Blender for
 independently animated/deforming or instanced geometry.
 
-Rendering and label times are printed separately and stored in each sample's
-`generation_timings` metadata. `label_visibility_backend` records which path
-was used, and `label_visibility_fallback_queries` counts ambiguous queries.
+Each sample's `generation_timings` records scene setup, RGB rendering,
+labeling, comparison previews, camera effects, and scene restoration. The
+scene setup total includes randomization, placement and camera checks, and motion
+setup. Secondary cube placement is timed within placement and camera checks.
+The label total includes label setup (sticker geometry and render-pass
+coverage when using Cryptomatte). The console also reports metadata writes and
+memory cleanup (every eight samples) in the full sample total, plus dataset setup and
+finalization times. `label_visibility_backend` records which path was used,
+and `label_visibility_fallback_queries` counts ambiguous queries.
 The default is `--label-visibility render`. `--label-visibility cached` uses
 geometric start/mid/end masks, and `--label-visibility scene` forces Blender's
 scene ray casts for debugging. `--label-raycasts` remains an alias. Legacy

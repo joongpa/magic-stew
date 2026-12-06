@@ -522,9 +522,9 @@ SECONDARY_CUBE_SCALE_RANGE = (0.45, 0.65)
 # set only the requested scene variables and return the same scene metadata
 # tuple as randomize_scene().
 HARD_CASE_BUILDERS: dict[str, object] = {}
-# Purging Blender's orphan-ID graph is more expensive than ordinary object
-# cleanup, so do it periodically during long-running generation.
-MEMORY_CLEANUP_INTERVAL = 32
+# Batch orphan cleanup while keeping the temporary background assets from
+# accumulating enough to slow down subsequent scene imports.
+MEMORY_CLEANUP_INTERVAL = 8
 DEFAULT_CYCLES_SAMPLES = 128
 CYCLES_ADAPTIVE_THRESHOLD = 0.03
 CYCLES_ADAPTIVE_MIN_SAMPLES = 16
@@ -4260,6 +4260,8 @@ def duplicate_secondary_cube(
         lateral_range = SECONDARY_CUBE_LATERAL_OFFSET_RANGE
         placement_zone = "behind_offset"
     clearance = random.uniform(0.02, 0.08)
+    min_z = transformed_min_z(render_parts, placement_rotation)
+    placement_z = BACKGROUND_TABLE_Z + clearance - min_z
     cropped_candidate = None
     for placement_attempt in range(64):
         right_offset = random.uniform(*lateral_range)
@@ -4269,11 +4271,10 @@ def duplicate_secondary_cube(
         horizontal_location = (
             table_right * right_offset + table_forward * depth_offset
         )
-        min_z = transformed_min_z(render_parts, placement_rotation)
         translation = Vector((
             horizontal_location.x,
             horizontal_location.y,
-            BACKGROUND_TABLE_Z + clearance - min_z,
+            placement_z,
         ))
         candidate_transform = (
             Matrix.Translation(translation) @ placement_rotation
@@ -6379,19 +6380,20 @@ def sticker_polygon_face_groups(
     polygons: list[object],
 ) -> list[tuple[str, list[object]]]:
     """Split a sticker mesh into its distinct axis-aligned sticker faces."""
+    by_axis = [[[], []] for _ in range(3)]
+    for polygon in polygons:
+        normal = polygon.normal
+        if normal.length <= 1e-6:
+            continue
+        for axis_index, component in enumerate(normal.normalized()):
+            if abs(component) > 0.92:
+                by_axis[axis_index][component > 0].append(polygon)
+                break
     groups = []
     for axis_index, axis_name in enumerate(("x", "y", "z")):
-        for sign in (-1, 1):
-            axis = axis_vector(axis_index, float(sign))
-            selected = [
-                polygon
-                for polygon in polygons
-                if polygon.normal.length > 1e-6
-                and polygon.normal.normalized().dot(axis) > 0.92
-            ]
-            if sum(float(getattr(polygon, "area", 0.0)) for polygon in selected) < 0.05:
-                continue
-            groups.append((f"{axis_name}{'p' if sign > 0 else 'n'}", selected))
+        for suffix, selected in zip(("n", "p"), by_axis[axis_index]):
+            if sum(float(polygon.area) for polygon in selected) >= 0.05:
+                groups.append((axis_name + suffix, selected))
     return groups
 
 
@@ -6405,49 +6407,45 @@ def sticker_surface_spec(
     if not polygons:
         return None
     transform = obj.matrix_world
-    world_vertices = []
+    transform_normal = transform.to_3x3()
+    vertices = obj.data.vertices
+    local_vertices = []
     world_polygons = []
+    polygon_geometry = []
     normal = Vector((0.0, 0.0, 0.0))
     for polygon in polygons:
-        polygon_vertices = [
-            transform @ obj.data.vertices[int(vertex_index)].co
-            for vertex_index in polygon.vertices
-        ]
+        polygon_vertices = [vertices[index].co for index in polygon.vertices]
+        local_normal = polygon.normal
+        weight = max(float(polygon.area), 1e-6)
+        transformed_normal = transform_normal @ local_normal
+        polygon_geometry.append((polygon, local_normal, weight, transformed_normal))
+        local_vertices.extend(polygon_vertices)
         if len(polygon_vertices) < 3:
             continue
-        world_vertices.extend(polygon_vertices)
-        world_polygons.append(polygon_vertices)
-        weight = max(float(getattr(polygon, "area", 0.0)), 1e-6)
-        transformed_normal = transform.to_3x3() @ polygon.normal
+        world_polygons.append([transform @ vertex for vertex in polygon_vertices])
         if transformed_normal.length > 1e-6:
             normal += transformed_normal.normalized() * weight
-    if not world_vertices:
+    if not world_polygons:
         return None
     # Blender's MeshPolygon.center can be badly biased for the concave ngons
     # used by the radial sticker meshes. Use the midpoint of the face's
     # tangential vertex bounds instead, retaining the face depth separately.
-    anchor_polygon = max(
-        polygons,
-        key=lambda polygon: max(float(getattr(polygon, "area", 0.0)), 1e-6),
-    )
-    center_local = anchor_polygon.center.copy()
-    local_normal = anchor_polygon.normal.normalized()
-    normal_axis = max(range(3), key=lambda axis_index: abs(local_normal[axis_index]))
-    for axis_index in range(3):
-        if axis_index == normal_axis:
-            continue
-        coordinates = [
-            float(obj.data.vertices[int(vertex_index)].co[axis_index])
-            for polygon in polygons
-            for vertex_index in polygon.vertices
-        ]
-        if coordinates:
-            center_local[axis_index] = (min(coordinates) + max(coordinates)) * 0.5
-    center = transform @ center_local
+    bounds = [(min(axis), max(axis)) for axis in zip(*local_vertices)]
+
+    def face_center(polygon, local_normal):
+        center_local = polygon.center.copy()
+        local_normal = local_normal.normalized()
+        normal_axis = max(range(3), key=lambda axis_index: abs(local_normal[axis_index]))
+        for axis_index, (low, high) in enumerate(bounds):
+            if axis_index != normal_axis:
+                center_local[axis_index] = (low + high) * 0.5
+        return transform @ center_local
+
+    anchor_polygon, local_normal, _, _ = max(polygon_geometry, key=lambda entry: entry[2])
+    center = face_center(anchor_polygon, local_normal)
     if normal.length <= 1e-6:
-        normal = (world_vertices[1] - world_vertices[0]).cross(
-            world_vertices[2] - world_vertices[0]
-        )
+        a, b, c = world_polygons[0][:3]
+        normal = (b - a).cross(c - a)
     if normal.length <= 1e-6:
         return None
     # Detached sticker meshes have a small bevel/thickness. Their volume
@@ -6462,36 +6460,12 @@ def sticker_surface_spec(
         )
         outward_hint = center - parent_center
         if outward_hint.length > 1e-6:
-            front_polygon = max(
-                polygons,
-                key=lambda polygon: (
-                    max(float(getattr(polygon, "area", 0.0)), 1e-6)
-                    * max(
-                        0.0,
-                        (transform.to_3x3() @ polygon.normal).normalized().dot(
-                            outward_hint.normalized()
-                        ),
-                    )
-                ),
+            outward = outward_hint.normalized()
+            front_polygon, local_normal, _, normal = max(
+                polygon_geometry,
+                key=lambda entry: entry[2] * max(0.0, entry[3].normalized().dot(outward)),
             )
-            center_local = front_polygon.center.copy()
-            local_normal = front_polygon.normal.normalized()
-            normal_axis = max(
-                range(3),
-                key=lambda axis_index: abs(local_normal[axis_index]),
-            )
-            for axis_index in range(3):
-                if axis_index == normal_axis:
-                    continue
-                coordinates = [
-                    float(obj.data.vertices[int(vertex_index)].co[axis_index])
-                    for polygon in polygons
-                    for vertex_index in polygon.vertices
-                ]
-                if coordinates:
-                    center_local[axis_index] = (min(coordinates) + max(coordinates)) * 0.5
-            center = transform @ center_local
-            normal = transform.to_3x3() @ front_polygon.normal
+            center = face_center(front_polygon, local_normal)
             if normal.dot(outward_hint) < 0.0:
                 normal.negate()
             center += normal.normalized() * 0.003
@@ -6571,6 +6545,8 @@ def sticker_keypoint_specs(main_cube_roots: list[bpy.types.Object]) -> list[dict
                 for index, material in enumerate(materials)
                 if material is not None and material.name == material_name
             }
+            if not material_indices:
+                continue
             material_polygons = [
                 polygon
                 for polygon in getattr(obj.data, "polygons", ())
@@ -6735,7 +6711,7 @@ def sticker_keypoint_bbox(
 
 def render_sticker_keypoints(
     label_path: Path,
-    mask_path: Path,
+    mask_path: Path | None,
     image_path: Path,
     main_cube_roots: list[bpy.types.Object],
     hand_roots: list[bpy.types.Object],
@@ -6882,14 +6858,15 @@ def render_sticker_keypoints(
         "\n".join(combined_lines) + ("\n" if combined_lines else ""),
         encoding="utf-8",
     )
-    write_sticker_keypoint_mask(
-        mask_path,
-        image_path,
-        keypoints,
-        width,
-        height,
-        landmark_pose_objects=landmark_pose_objects,
-    )
+    if mask_path is not None:
+        write_sticker_keypoint_mask(
+            mask_path,
+            image_path,
+            keypoints,
+            width,
+            height,
+            landmark_pose_objects=landmark_pose_objects,
+        )
     return combined_lines, {
         "format": "YOLO pose combined landmark and sticker-center keypoints",
         "class_names": list(COMBINED_KEYPOINT_CLASS_NAMES),
@@ -9901,46 +9878,57 @@ def sample_indices_in_output_dir(output_dir: Path) -> set[int]:
     return indices
 
 
-def load_metadata_records(path: Path) -> list[dict[str, object]]:
-    """Load metadata, recovering the completed prefix after an interruption."""
+def iter_metadata_records(path: Path) -> Iterator[dict[str, object]]:
+    """Stream the metadata array, recovering its completed prefix after interruption."""
     if not path.exists():
-        return []
-    text = path.read_text(encoding="utf-8")
-    try:
-        value = json.loads(text)
-    except json.JSONDecodeError:
-        decoder = json.JSONDecoder()
+        return
+    decoder = json.JSONDecoder()
+    chunk_size = 1024 * 1024
+    with path.open(encoding="utf-8") as source:
+        buffer = ""
         position = 0
-        while position < len(text) and text[position].isspace():
-            position += 1
-        if position >= len(text) or text[position] != "[":
-            return []
+
+        def next_token():
+            nonlocal buffer, position
+            while True:
+                while position < len(buffer) and buffer[position].isspace():
+                    position += 1
+                if position < len(buffer):
+                    return buffer[position]
+                buffer = source.read(chunk_size)
+                position = 0
+                if not buffer:
+                    return ""
+
+        if next_token() != "[":
+            return
         position += 1
-        records: list[dict[str, object]] = []
-        while True:
-            while position < len(text) and text[position].isspace():
-                position += 1
-            if position >= len(text) or text[position] == "]":
-                break
-            try:
-                item, end = decoder.raw_decode(text, position)
-            except json.JSONDecodeError:
-                break
-            if isinstance(item, dict):
-                records.append(item)
+        while next_token() not in ("", "]"):
+            while True:
+                try:
+                    item, end = decoder.raw_decode(buffer, position)
+                except json.JSONDecodeError:
+                    chunk = source.read(chunk_size)
+                    if not chunk:
+                        return
+                else:
+                    # A numeric value can end at the chunk boundary or continue
+                    # into the next chunk. Dataset records are JSON objects.
+                    if not isinstance(item, (int, float)) or (
+                        end < len(buffer) and buffer[end] in " \t\r\n,]"
+                    ):
+                        break
+                    chunk = source.read(chunk_size)
+                    if not chunk:
+                        break
+                buffer = buffer[position:] + chunk
+                position = 0
             position = end
-            while position < len(text) and text[position].isspace():
-                position += 1
-            if position < len(text) and text[position] == ",":
-                position += 1
-                continue
-            if position < len(text) and text[position] == "]":
-                break
-            break
-        return records
-    if not isinstance(value, list):
-        return []
-    return [item for item in value if isinstance(item, dict)]
+            if isinstance(item, dict):
+                yield item
+            if next_token() != ",":
+                return
+            position += 1
 
 
 def metadata_sample_indices(records: Iterable[dict[str, object]]) -> set[int]:
@@ -9976,7 +9964,9 @@ def generate_dataset(
     label_raycasts: str = "render",
     min_visible_sticker_pixels: float | None = None,
     min_sticker_pixel_coverage: float = DEFAULT_MIN_STICKER_PIXEL_COVERAGE,
+    write_mask_previews: bool = True,
 ) -> None:
+    batch_started = time.perf_counter()
     if (width, height) not in RFDETR_KEYPOINT_DATASET_RESOLUTIONS:
         raise ValueError(
             "RF-DETR Keypoint dataset generation requires one of "
@@ -9990,7 +9980,8 @@ def generate_dataset(
     pose_dir = output_dir / POSE_LABEL_DIRECTORY
     metadata_dir = output_dir / "metadata"
     images_dir.mkdir(parents=True, exist_ok=True)
-    masks_dir.mkdir(parents=True, exist_ok=True)
+    if write_mask_previews:
+        masks_dir.mkdir(parents=True, exist_ok=True)
     pose_dir.mkdir(parents=True, exist_ok=True)
     metadata_dir.mkdir(parents=True, exist_ok=True)
     atomic_write_text(
@@ -10041,7 +10032,7 @@ def generate_dataset(
                 "min_sticker_pixel_coverage": min_sticker_pixel_coverage,
                 "sticker_visibility_policy": "connected_clear_patch_with_3x3_core",
                 "mask_output": (
-                    "Rendered image with landmark keypoints and color-coded "
+                    "Optional rendered image with landmark keypoints and color-coded "
                     "sticker-center keypoints."
                 ),
             },
@@ -10132,12 +10123,16 @@ def generate_dataset(
 
     ensure_hand_assets_loaded()
     metadata_path = output_dir / "metadata.json"
-    metadata_records = load_metadata_records(metadata_path)
-    published_indices = metadata_sample_indices(metadata_records)
+    published_indices = metadata_sample_indices(iter_metadata_records(metadata_path))
     existing_indices = sample_indices_in_output_dir(output_dir)
     existing_indices.update(published_indices)
     next_sample_index = max(existing_indices, default=-1) + 1
+    print(f"Dataset setup took {time.perf_counter() - batch_started:.2f}s", flush=True)
     for index in range(count):
+        sample_started = time.perf_counter()
+        sample_index = next_sample_index + index
+        stem = f"{sample_index:06d}"
+        print(f"[{stem}] Preparing scene ({index + 1}/{count})...", flush=True)
         auto_sample_hard_case = (
             hard_case == DEFAULT_HARD_CASE
             and HARD_CASE_AUTO_SAMPLING_ENABLED
@@ -10196,6 +10191,7 @@ def generate_dataset(
                 background_object_count=background_object_count,
                 solved=cube_solved,
             )
+        placement_started = time.perf_counter()
         base_cube_pose = cube_pose
         objects = cube_objects()
         core_objects = core_fill_objects()
@@ -10204,10 +10200,8 @@ def generate_dataset(
             obj.name: obj.matrix_world.copy() for obj in cube_pose_objects
         }
 
-        sample_index = next_sample_index + index
-        stem = f"{sample_index:06d}"
         image_path = images_dir / f"{stem}.png"
-        mask_path = masks_dir / f"{stem}.png"
+        mask_path = masks_dir / f"{stem}.png" if write_mask_previews else None
         pose_label_path = pose_dir / f"{stem}.txt"
 
         hands = hand_objects()
@@ -10287,6 +10281,7 @@ def generate_dataset(
         # their final world transforms.  Placement bounds are therefore in the
         # same coordinate system as the rendered scene, and visible hands are
         # treated as collision obstacles.
+        secondary_placement_started = time.perf_counter()
         if active_hard_case != SOLID_BACKGROUND_PATCH_HARD_CASE:
             secondary_cube = duplicate_secondary_cube(
                 objects,
@@ -10296,6 +10291,7 @@ def generate_dataset(
             )
             if secondary_cube is not None:
                 background_randomization["secondary_cube"] = secondary_cube
+        secondary_placement_seconds = time.perf_counter() - secondary_placement_started
         sticker_materials["white_center_logo"] = randomize_cube_logo(objects)
 
         # Hard-case builders use controlled cameras and therefore do not pass
@@ -10330,6 +10326,7 @@ def generate_dataset(
                 f"Probe: {final_visibility_probe}"
             )
 
+        motion_setup_started = time.perf_counter()
         try:
             localized_blur_object_axes = layer_turn_blur_object_axes(
                 layer_state,
@@ -10355,14 +10352,14 @@ def generate_dataset(
                 sticker_roots = list(objects) + core_objects
                 prepared_specs = None
                 rendered_masks = None
-                label_setup_seconds = 0.0
                 capture = RenderedVisibility(bpy.context.scene) if label_raycasts == "render" else nullcontext(None)
                 with capture as rendered_visibility:
                     render_started = time.perf_counter()
                     render_png(image_path)
-                    render_seconds = time.perf_counter() - render_started
+                    render_finished = time.perf_counter()
+                    render_seconds = render_finished - render_started
+                    print(f"[{stem}] RGB rendered in {render_seconds:.2f}s; preparing labels...", flush=True)
                     if rendered_visibility is not None:
-                        setup_started = time.perf_counter()
                         prepared_specs = sticker_keypoint_specs(sticker_roots)
                         source_classes = {}
                         for spec in prepared_specs:
@@ -10372,19 +10369,19 @@ def generate_dataset(
                         if all(len(classes) == 1 for classes in source_classes.values()):
                             coverage = rendered_visibility.read(source_classes)
                             rendered_masks = {spec["mask_key"]: coverage[spec["source_object"]] for spec in prepared_specs}
-                        label_setup_seconds = time.perf_counter() - setup_started
                 rotational_blur = animation.metadata
                 if rotational_blur is not None and rendered_masks is not None:
                     rotational_blur["bbox_policy"] = "rendered_cryptomatte_support"
+                preview_started = time.perf_counter()
                 if preview_callback is not None:
                     preview_callback(image_path, animation)
+                degradation_started = time.perf_counter()
                 camera_degradation = apply_camera_degradation(
                     image_path,
                     probability=degrade_probability,
                 )
-                cube_visibility_states = set_mesh_objects_render_visible(sticker_roots)
                 labels_started = time.perf_counter()
-                print(f"[{stem}] RGB rendered in {render_seconds:.2f}s; generating labels...", flush=True)
+                cube_visibility_states = set_mesh_objects_render_visible(sticker_roots)
                 try:
                     if motion is not None and label_raycasts in ("cached", "render"):
                         motion.set_time(0.5)
@@ -10425,17 +10422,34 @@ def generate_dataset(
                     label_visibility_fallbacks = motion.label_raycaster.fallback_queries if motion is not None and motion.label_raycaster is not None else 0
                 finally:
                     restore_mesh_object_visibility(cube_visibility_states)
-                label_seconds = label_setup_seconds + time.perf_counter() - labels_started
+                labels_finished = time.perf_counter()
         finally:
             restore_hand_objects(hands, hand_states)
 
+        generation_finished = time.perf_counter()
+        scene_setup_seconds = render_started - sample_started
+        preview_seconds = degradation_started - preview_started
+        degradation_seconds = labels_started - degradation_started
+        label_setup_seconds = preview_started - render_finished
+        label_seconds = label_setup_seconds + labels_finished - labels_started
+        scene_restore_seconds = generation_finished - labels_finished
         metadata_entry = {
             "active_random_seed": ACTIVE_RANDOM_SEED,
             "hard_case": active_hard_case,
             "generation_mode": "standard",
             "generation_timings": {
+                "scene_setup_seconds": scene_setup_seconds,
+                "scene_randomization_seconds": placement_started - sample_started,
+                "placement_and_camera_checks_seconds": motion_setup_started - placement_started,
+                "secondary_cube_placement_seconds": secondary_placement_seconds,
+                "motion_setup_seconds": render_started - motion_setup_started,
                 "rgb_render_seconds": render_seconds,
+                "label_setup_seconds": label_setup_seconds,
+                "preview_render_seconds": preview_seconds,
+                "camera_degradation_seconds": degradation_seconds,
                 "label_seconds": label_seconds,
+                "scene_restore_seconds": scene_restore_seconds,
+                "sample_generation_seconds": generation_finished - sample_started,
             },
             "label_visibility_backend": label_visibility_backend,
             "label_visibility_fallback_queries": label_visibility_fallbacks,
@@ -10458,7 +10472,7 @@ def generate_dataset(
                 "height": height,
                 "variant": "base",
             },
-            "mask": str(mask_path),
+            "mask": str(mask_path) if mask_path is not None else None,
             "pose_label": str(pose_label_path),
             "pose_label_valid": pose_label_valid,
             "sticker_keypoints": sticker_keypoint_metadata,
@@ -10488,21 +10502,29 @@ def generate_dataset(
             metadata_dir / f"{stem}.json",
             json.dumps(metadata_entry, separators=(",", ":")) + "\n",
         )
+        metadata_finished = time.perf_counter()
         if (index + 1) % MEMORY_CLEANUP_INTERVAL == 0:
             cleanup_blender_memory()
-        mask_message = f", {mask_path}"
+        sample_finished = time.perf_counter()
+        mask_message = f", {mask_path}" if mask_path is not None else ""
         blend_asset_count = background_randomization.get("blend_asset_count", 0)
         blend_asset_sources = background_randomization.get("blend_asset_sources", [])
         print(
-            f"Wrote {image_path}{mask_message}, "
-            f"and {pose_label_path} "
+            f"Wrote {image_path}{mask_message} and {pose_label_path} "
             f"with {metadata_entry['objects']} combined keypoints, "
             f"{blend_asset_count} blend background assets {blend_asset_sources}, "
             f"{'with' if rotational_blur else 'without'} rotational blur "
             f"and {'with' if camera_degradation else 'without'} camera degradation; "
-            f"RGB {render_seconds:.2f}s, labels {label_seconds:.2f}s"
+            f"total {sample_finished - sample_started:.2f}s "
+            f"(scene setup {scene_setup_seconds:.2f}s, RGB {render_seconds:.2f}s, "
+            f"labels {label_seconds:.2f}s, previews {preview_seconds:.2f}s, "
+            f"camera effects {degradation_seconds:.2f}s, scene restore {scene_restore_seconds:.2f}s, "
+            f"metadata {metadata_finished - generation_finished:.2f}s, "
+            f"memory cleanup {sample_finished - metadata_finished:.2f}s)",
+            flush=True,
         )
 
+    batch_finalize_started = time.perf_counter()
     # Existing datasets may have records only in the combined file. Include
     # those records and any per-image files from this or an interrupted run.
     unpublished_paths = sorted(
@@ -10513,7 +10535,7 @@ def generate_dataset(
     unpublished_records = (
         json.loads(path.read_text(encoding="utf-8")) for path in unpublished_paths
     )
-    write_metadata_snapshot(metadata_path, chain(metadata_records, unpublished_records))
+    write_metadata_snapshot(metadata_path, chain(iter_metadata_records(metadata_path), unpublished_records))
 
     data_yaml = output_dir / "data.yaml"
     atomic_write_text(
@@ -10533,12 +10555,20 @@ def generate_dataset(
             for index, name in enumerate(COMBINED_KEYPOINT_CLASS_NAMES)
         ),
     )
+    batch_finished = time.perf_counter()
+    print(
+        f"Dataset finalization took {batch_finished - batch_finalize_started:.2f}s. "
+        f"Generated {count} samples in {batch_finished - batch_started:.2f}s including setup.",
+        flush=True,
+    )
 
 
 def cli_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser()
     parser.add_argument("--count", type=int, default=1)
     parser.add_argument("--output-dir", type=Path, default=Path(DEFAULT_OUTPUT_DIR))
+    parser.add_argument("--no-mask-previews", action="store_true",
+                        help="Skip writing annotated PNGs under masks/ while keeping pose labels.")
     parser.add_argument(
         "--gpu",
         action="store_true",
@@ -10670,6 +10700,7 @@ def main() -> None:
         label_raycasts=args.label_raycasts,
         min_visible_sticker_pixels=args.min_visible_sticker_pixels,
         min_sticker_pixel_coverage=args.min_sticker_pixel_coverage,
+        write_mask_previews=not args.no_mask_previews,
     )
 
 

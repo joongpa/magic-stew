@@ -18,6 +18,8 @@ def independently_animated(data):
 class LabelRaycaster:
     @classmethod
     def build(cls, depsgraph, motion, cube_roots, sticker_keys=None):
+        import numpy as np
+
         pivots = {obj.name for obj in motion.pivots}
         roots = {obj.name for obj in cube_roots}
         objects = []
@@ -98,12 +100,22 @@ class LabelRaycaster:
                 return None
             try:
                 mesh.calc_loop_triangles()
-                offset = len(group["vertices"])
-                transform = evaluated.matrix_world
-                group["vertices"].extend(transform @ vertex.co for vertex in mesh.vertices)
-                for triangle in mesh.loop_triangles:
-                    group["triangles"].append(tuple(offset + index for index in triangle.vertices))
-                    group["owners"].append((obj, triangle.polygon_index))
+                vertices = np.empty((len(mesh.vertices), 3), dtype=np.float32)
+                mesh.vertices.foreach_get("co", vertices.ravel())
+                transform = np.asarray(evaluated.matrix_world, dtype=np.float32)[:3]
+                # Keep the same float32 multiply/add order as Matrix @ Vector.
+                world = vertices[:, :1] * transform[:, 0]
+                world += vertices[:, 1:2] * transform[:, 1]
+                world += vertices[:, 2:] * transform[:, 2]
+                world += transform[:, 3]
+                triangles = np.empty((len(mesh.loop_triangles), 3), dtype=np.int32)
+                mesh.loop_triangles.foreach_get("vertices", triangles.ravel())
+                triangles += len(group["vertices"])
+                polygons = np.empty(len(triangles), dtype=np.int32)
+                mesh.loop_triangles.foreach_get("polygon_index", polygons)
+                group["vertices"].extend(world.tolist())
+                group["triangles"].extend(triangles.tolist())
+                group["owners"].extend((obj, polygon) for polygon in polygons.tolist())
             finally:
                 evaluated.to_mesh_clear()
         for name, family in result.families.items():

@@ -99,6 +99,29 @@ class NativeBlurTests(unittest.TestCase):
             self.assertEqual(len(bpy.data.objects), objects)
         self.assertTrue(bpy.context.scene.render.use_motion_blur)
 
+    def test_metadata_snapshot_streams_completed_records_on_resume(self):
+        import json
+        import tempfile
+        from itertools import chain
+
+        from apply_blender_cube_moves import iter_metadata_records, write_metadata_snapshot
+
+        completed = [
+            {"pose_label": "pose/000000.txt", "details": 'a"\\{}[]' * 200_000},
+            {"pose_label": "pose/000001.txt"},
+        ]
+        new_record = {"pose_label": "pose/000002.txt"}
+        with tempfile.TemporaryDirectory() as directory:
+            snapshot = Path(directory) / "metadata.json"
+            snapshot.write_text(
+                "[\n" + ",\n".join(map(json.dumps, completed)) + ',\n{"pose_label":',
+                encoding="utf-8",
+            )
+            write_metadata_snapshot(
+                snapshot, chain(iter_metadata_records(snapshot), [new_record]),
+            )
+            self.assertEqual(list(iter_metadata_records(snapshot)), [*completed, new_record])
+
     def test_global_shutter_masks_evaluate_each_exposure_time_once(self):
         import apply_blender_cube_moves as generator
 
