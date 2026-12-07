@@ -1,6 +1,18 @@
 {
-  "version": "f9a7e12480566a35332c",
+  "version": "a14196adbc1e820fa3cd",
   "assets": [
+    {
+      "path": "assets/app-ClfcoSyK.css",
+      "revision": "71960e7cff97140683884a5d26cd077d72a94ca1147b166666803c83913f12fa",
+      "integrity": "sha256-cZYOfP+XFAaDiEpdJs0HfXKpTKEUexZmZoA8g5E/Evo=",
+      "precache": true
+    },
+    {
+      "path": "assets/app-D9Y0ehhN.js",
+      "revision": "0684330c4e64e8e49d6564bb1c9a22752b7d5f6799c110392056a3616692066f",
+      "integrity": "sha256-BoQzDE5k6OSdZWS7HJoidSt9X2eZwRA5IFajYWaSBm8=",
+      "precache": true
+    },
     {
       "path": "assets/big-puzzle-orientation-KJL4OFV2-ZweInijD.js",
       "revision": "c4722c19e8d3ac47146146ee29122693f6abfe9485d7ddcad330ee1a5dd6732c",
@@ -32,15 +44,27 @@
       "precache": true
     },
     {
+      "path": "assets/detectorLab-BTzPf-AH.css",
+      "revision": "93aaf38a9856e542178b5594987787915007eb074784a3726c286917fc5482c6",
+      "integrity": "sha256-k6rziphW5UIXi1WUmHeHkVAH6wdHhKNybChpF/xUgsY=",
+      "precache": true
+    },
+    {
+      "path": "assets/detectorLab-Bem3R_7o.js",
+      "revision": "6b6e6184c254672d566f3ce30839696f330511d06181417dae482364f7342a77",
+      "integrity": "sha256-a25hhMJUZy1WbzzjCDlpbzMFEdBhgUF9rkgjZPc0Knc=",
+      "precache": true
+    },
+    {
       "path": "assets/diagnostics.worker-CJtO0hfQ.js",
       "revision": "cc825995b5eceb67efd8d134bfb84d76813e991617307701a2472bb47e53b412",
       "integrity": "sha256-zIJZlbXs62fv2NE0v7hNdoE+mRYXMHcBokcrtH5TtBI=",
       "precache": true
     },
     {
-      "path": "assets/gpu-preprocess-DrSLN6C-.js",
-      "revision": "7536e58dd5b724a749d8658513dee6d648d74edc66cb24bbbcb6e90745851a6f",
-      "integrity": "sha256-dTbljdW3JKdJ2GWFE97m1kjXTtxmyyS7vLbpB0WFGm8=",
+      "path": "assets/gpu-preprocess-CamLgoSU.js",
+      "revision": "5b135f7a0e629ca595b87e2bee9457410f56dba9efc55e83d8cb57377b40ab90",
+      "integrity": "sha256-WxNfeg5inKWVuH4r7pRXQQ9W26nvxV6D2MtXN3tAq5A=",
       "precache": true
     },
     {
@@ -50,27 +74,15 @@
       "precache": true
     },
     {
-      "path": "assets/index-CVxCVMfJ.js",
-      "revision": "9a36e59db783847636ddc55988b2fb173bd6e36ad4cb2ac9a48f69fec154e669",
-      "integrity": "sha256-mjblnbeDhHY23cVZiLL7FzvW42rUyyrJpI9p/sFU5mk=",
-      "precache": true
-    },
-    {
-      "path": "assets/index-DND-VV8t.css",
-      "revision": "72add6dcecb4b461cb7ab7b414282d621c66303b73996fdb7d6a7c37b9e9ec3e",
-      "integrity": "sha256-cq3W3Oy0tGHLere0FCgtYhxmMDtzmW/bfWp8N7np7D4=",
-      "precache": true
-    },
-    {
       "path": "assets/index-DTA3g5cW.js",
       "revision": "6d91b1691fb6007be4fcaa1fdc9a8b09b9728ac937574346f780c6bea3ae9347",
       "integrity": "sha256-bZGxaR+2AHvk/Kof3JqLCblyisk3V0NG94DGvqOuk0c=",
       "precache": true
     },
     {
-      "path": "assets/inference.worker-DOLaQPiC.js",
-      "revision": "2e0c07886376ac62ed9656f838517e2d04a2ef5af2f42876a8b3ddcde6ee8138",
-      "integrity": "sha256-LgwHiGN2rGLtllb4OFF+LQSi71ry9Ch2qLPdzebugTg=",
+      "path": "assets/inference.worker-draC57OG.js",
+      "revision": "25ae5dd4db13567b3cf30867e00d8862970cf22d9278447e854a82b4aed8fe6d",
+      "integrity": "sha256-Ja5d1NsTVns88whn4A2IYpcM8i2SeER+hUqCtK7Y/m0=",
       "precache": true
     },
     {
@@ -206,6 +218,24 @@
       "precache": true
     },
     {
+      "path": "assets/sticker-groups-7FvKOiIl.js",
+      "revision": "694337a5216328853cd361fba3ed86cbc0daf759f658c7fd2ff902e8681a6c2f",
+      "integrity": "sha256-aUM3pSFjKIU802H7o+2Gy8Da91n2WMf9L/kC6GgabC8=",
+      "precache": true
+    },
+    {
+      "path": "assets/sticker-groups-mSxZ0FU1.css",
+      "revision": "bedbf8e5b5d401c41695ca38d12e573205a210302a034d823563c5c6c60e4548",
+      "integrity": "sha256-vtv45bXUAcQWlco40S5XMgWiEDAqA02CNWPFxsYORUg=",
+      "precache": true
+    },
+    {
+      "path": "assets/trim-preview.worker-B5hDb1az.js",
+      "revision": "2c0f84af56c2780e9da28f584438b242be8793c51b21d863ce1f69cd917b5ab5",
+      "integrity": "sha256-LA+Er1bCeA6doo9YRDiyQr6Hk8UbIdhjzh9pzZF7WrU=",
+      "precache": true
+    },
+    {
       "path": "assets/twips-IMF5RNH5-CXzOTcsr.js",
       "revision": "84018df1a5c92ed5f6e67aeee649dc84038fa11d4b004d2380b374790cab0ae7",
       "integrity": "sha256-hAGN8aXJLtX25nru5knchAOPoR1LAE0jgLN0eQyrCuc=",
@@ -224,15 +254,21 @@
       "precache": true
     },
     {
-      "path": "assets/video-export-BQeI3X0i.js",
-      "revision": "34a2c63c7780acf85ba8949168747e62bb61d708b10e6b61efe55ab0bec62c99",
-      "integrity": "sha256-NKLGPHeArPhbqJSRaHR+Yrth1wixDmth7+VasL7GLJk=",
+      "path": "assets/video-export-ChvUMs8j.js",
+      "revision": "56180c1693fded5a6ac3fe641e36d79e18c59c78e0985b7150b2b8e2f925467f",
+      "integrity": "sha256-VhgMFpP97Vpqw/5kHjbXnhjFnHjgmFtxULK44vklRn8=",
+      "precache": true
+    },
+    {
+      "path": "detector-lab/index.html",
+      "revision": "a4c5a619899e626fd30d6dc02bec0ca44ed05ad2545c0b4222015c8dbf87cd7b",
+      "integrity": "sha256-pMWmGYmeYm/TDW3AK+wMpE7QWtJUXAtCIgFcjb+HzXs=",
       "precache": true
     },
     {
       "path": "index.html",
-      "revision": "30bcdd4c0fa51e5054a38b3ced1684a6dfa7dae1be27ca8eb287f14a78f5d970",
-      "integrity": "sha256-MLzdTA+lHlBUo4s87RaEpt+n2uG+J8qOsofxSnj12XA=",
+      "revision": "7ee84d74cba096907aa251c41987ee3562f854e5ef6c8c05af3393c68af8af06",
+      "integrity": "sha256-fuhNdMuglpB6olHEGYfuNWL4VOXvbIwFrzOTxor4rwY=",
       "precache": true
     },
     {
@@ -260,9 +296,9 @@
       "precache": true
     },
     {
-      "path": "pose/cpu-pipeline.d0cffffd9cf47463.wasm",
-      "revision": "d0cffffd9cf47463a227979e521bcf51a5334fc28248004dba6714265cd3edb5",
-      "integrity": "sha256-0M///Zz0dGOiJ5eeUhvPUaUzT8KCSABNumcUJlzT7bU=",
+      "path": "pose/cpu-pipeline.0a95198c94d2eb8c.wasm",
+      "revision": "0a95198c94d2eb8ce9c97945f995acc7e9f0e1b91ae852a3597c81b7f2e62150",
+      "integrity": "sha256-CpUZjJTS64zpyXlF+ZWsx+nw4bka6FKjWXyBt/LmIVA=",
       "precache": true
     },
     {
@@ -321,8 +357,8 @@
     },
     {
       "path": "pose/pipeline.json",
-      "revision": "e9f1e5476b9bddb3be47bebe66c1596b4940ed4371fde98e14dd458c69b732fd",
-      "integrity": "sha256-6fHlR2ub3bO+R76+ZsFZa0lA7UNx/emOFN1FjGm3Mv0=",
+      "revision": "78e38e1acb80967aa1cbd359704fbb752e03137f880044116863d9f5a4ffbbd7",
+      "integrity": "sha256-eOOOGsuAlnqhy9NZcE+7dS4DE3+IAEQRaGPZ9aT/u9c=",
       "precache": true
     },
     {

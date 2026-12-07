@@ -379,10 +379,12 @@
       status = "Loading detectors…";
       const detector = detectorClient(message => { if (token === generation) status = message; });
       client = detector;
-      const { manifest: model, settings, backend: provider } = await detector.ready();
+      const { manifest: model, settings } = await detector.ready().catch(cause => {
+        throw new Error(`${cause.message} The detector requires WebGPU. CPU inference is disabled.`);
+      });
       if (token !== generation) return;
       manifest = model;
-      backend = provider === "webgpu" ? "WebGPU" : "CPU / WASM";
+      backend = "WebGPU";
       status = "Analyzing frames in order…";
       for (let frame = await clip.next(); frame; frame = await clip.next()) {
         if (token !== generation) { frame.close(); return; }

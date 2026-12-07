@@ -1,5 +1,4 @@
 import type { Box, FrameResult, InferenceBackend, ModelManifest, Settings, WorkerRequest, WorkerResponse } from "../lib/detector";
-import { hasWebGpuAdapter } from "../lib/runtime-config";
 import type { PixelCrop } from "../lib/source-crop";
 
 type Ready = Extract<WorkerResponse, { type: "ready" }>;
@@ -14,11 +13,13 @@ export function detectorClient(onProgress: (message: string) => void) {
     pending?.reject(error);
     pending = undefined;
   };
-  worker.onerror = () => fail(new Error("The detector worker could not start."));
+  worker.onerror = (event) => fail(new Error(event.message || "The detector worker stopped unexpectedly."));
   worker.onmessage = ({ data }: MessageEvent<WorkerResponse>) => {
     if (data.type === "progress") {
       const detail = data.fraction < 1 ? ` · ${Math.round(data.fraction * 100)}%` : " · preparing";
       onProgress(data.stage + detail);
+    } else if (data.type === "initializing") {
+      onProgress(`${data.step}…`);
     } else if (data.type === "error") {
       fail(new Error(data.message));
     } else if (pending?.kind === data.type) {
@@ -48,7 +49,7 @@ export function detectorClient(onProgress: (message: string) => void) {
     });
   }
 
-  const ready = async (preferredBackend?: InferenceBackend) => {
+  const ready = async (backend: InferenceBackend = "webgpu") => {
     const response = await fetch(new URL("models/detector.json", baseUrl));
     if (!response.ok || !response.headers.get("content-type")?.includes("json"))
       throw new Error("Detector files are missing. See web/README.md for setup.");
@@ -56,7 +57,6 @@ export function detectorClient(onProgress: (message: string) => void) {
     if (manifest.version !== 3 || manifest.classes.length !== 9 ||
         manifest.layout !== "NCHW-xywh-classes-keypoint" || !manifest.bbox || !manifest.tracking)
       throw new Error("The detector manifest is incompatible with this viewer.");
-    const backend = preferredBackend ?? (await hasWebGpuAdapter(navigator.gpu) ? "webgpu" : "wasm");
     await send<Ready>("ready", { type: "init", baseUrl, manifest, size: manifest.defaultSize, backend });
     const settings: Settings = {
       thresholds: manifest.classThresholds, bboxThreshold: manifest.bbox.threshold,

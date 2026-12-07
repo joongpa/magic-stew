@@ -19,6 +19,9 @@ npm run dev
 
 Open the printed localhost URL in a browser with WebGPU support. Image and video
 uploads use the detector at `/`; camera solves use the cube timer at `/timer`.
+Detector inference requires a WebGPU adapter inside the browser worker.
+If initialization fails, the app shows the failing step. CPU inference is disabled
+on the site.
 Use **Crop image** or **Crop video** to select the area sent to the detector.
 From review, use **Crop video** to revise the crop while keeping the selected
 time range. Applying a crop returns to solve setup and clears the detections

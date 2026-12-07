@@ -159,6 +159,7 @@ export type WorkerRequest =
     };
 export type WorkerResponse =
   | { type: "progress"; fraction: number; stage: string }
+  | { type: "initializing"; step: string }
   | {
       type: "ready";
       threads: number;

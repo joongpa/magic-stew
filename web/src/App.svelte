@@ -47,7 +47,6 @@
   import {TimerCaptureGate} from './lib/timer-capture';
   import {workspacePath,workspaceFromPath,type WorkspaceTab} from './lib/workspace-route';
   import {offlineCacheReady} from './lib/offline-cache';
-  import {hasWebGpuAdapter} from './lib/runtime-config';
   import SourceCropper from './lib/SourceCropper.svelte';
   import {cropPixels} from './lib/source-crop';
   import type {SourceCrop, PixelCrop} from './lib/source-crop';
@@ -159,7 +158,7 @@
   let detectorIdentity:Extract<WorkerResponse,{type:'ready'}>['models'],detectorPreprocessing='gpu';
   let activeRunId:string|undefined;
   let status = $state<"loading" | "ready" | "error">("loading");
-  let loadingText = $state("Checking WebGPU…");
+  let loadingText = $state("Preparing app files…");
   let error = $state("");
   let mediaError = $state("");
   let sourceName = $state("No source selected");
@@ -884,26 +883,20 @@
     resetPose = true;
     worker?.terminate();
     worker = undefined;
-    if (backend === "webgpu" && !window.isSecureContext) {
+    if (!window.isSecureContext) {
       error =
         "Open this app over HTTPS or localhost to use WebGPU and the camera.";
       status = "error";
       return;
     }
-    if (backend === "webgpu" && !("gpu" in navigator)) {
+    if (!("gpu" in navigator)) {
       error =
         "WebGPU is required. Open this app in a browser that supports WebGPU.";
       status = "error";
       return;
     }
-    loadingText = backend === "webgpu" ? "Checking WebGPU…" : "Preparing app files…";
+    loadingText = "Preparing app files…";
     try {
-      if (backend === "webgpu") {
-        const available = await hasWebGpuAdapter(navigator.gpu);
-        if (disposed || request !== modelGeneration) return;
-        if (!available) throw new Error("WebGPU is unavailable on this device or browser.");
-      }
-      loadingText = "Preparing app files…";
       await offlineCacheReady();
       if (disposed || request !== modelGeneration) return;
       loadingText = "Reading detector configuration…";
@@ -916,38 +909,52 @@
           throw new Error(
             "Detector files are missing. Add the files described in web/README.md.",
           );
-        manifest = await response.json();
+        const config: ModelManifest = await response.json();
         if (
-          !manifest ||
-          manifest.version !== 3 ||
-          !manifest.bbox ||
-          !manifest.tracking ||
-          manifest.layout !== "NCHW-xywh-classes-keypoint" ||
-          manifest.classes.length !== 9 ||
-          manifest.keypointShape.join(",") !== "1,3"
+          !config ||
+          config.version !== 3 ||
+          !config.bbox ||
+          !config.tracking ||
+          config.layout !== "NCHW-xywh-classes-keypoint" ||
+          config.classes?.length !== 9 ||
+          config.keypointShape?.join(",") !== "1,3"
         )
           throw new Error(
             "Incompatible detector manifest. Re-export the checkpoint.",
           );
+        manifest = config;
         thresholds = [...manifest.classThresholds];
         presenceThreshold = manifest.presenceThreshold;
         bboxThreshold = manifest.bbox.threshold;
         roiPadding = manifest.tracking.roiPadding;
       }
       if (disposed || request !== modelGeneration) return;
-      loadingText = `Loading ${size} × ${size} detector…`;
+      loadingText = "Starting the WebGPU detector worker…";
       const currentWorker = new Worker(
         new URL("./lib/inference.worker.ts", import.meta.url),
         { type: "module" },
       );
       worker = currentWorker;
+      const failWorker = (message: string) => {
+        if (disposed || currentWorker !== worker) return;
+        currentWorker.terminate();
+        worker = undefined;
+        status = "error";
+        error = message;
+        capture?.pause();
+        if (currentFrame) presenter.releaseFrame(currentFrame.snapshot);
+        currentFrame = undefined;
+        markIdle();
+        void flushPose();
+      };
       currentWorker.onmessage = async ({ data }: MessageEvent<WorkerResponse>) => {
-        if (currentWorker !== worker) return;
+        if (disposed || currentWorker !== worker) return;
+        if (data.type === "initializing") loadingText = `${data.step}…`;
         if (data.type === "progress")
           loadingText =
             data.fraction < 1
               ? `Downloading ${data.stage.toLowerCase()} · ${Math.round(data.fraction * 100)}%`
-              : `${data.stage} · preparing ${backend === "webgpu" ? "GPU" : "CPU"}…`;
+              : `Finishing the ${data.stage.toLowerCase()} download…`;
         if (data.type === "ready") {
           detectorIdentity=data.models;detectorPreprocessing=data.preprocessing;
           status = "ready";
@@ -956,15 +963,7 @@
           else if (running) scheduleNext();
           else if (presenter.snapshot) void inferFrame();
         }
-        if (data.type === "error") {
-          status = "error";
-          error = data.message;
-          capture?.pause();
-          if (currentFrame) presenter.releaseFrame(currentFrame.snapshot);
-          currentFrame = undefined;
-          markIdle();
-          void flushPose();
-        }
+        if (data.type === "error") failWorker(data.message);
         if (data.type === "result") {
           const completed = currentFrame;
           currentFrame = undefined;
@@ -996,14 +995,9 @@
         }
 
       };
-      currentWorker.onerror = () => {
-        status = "error";
-        error = "The detector worker could not start. Reload the detector.";
-        capture?.pause();
-        if (currentFrame) presenter.releaseFrame(currentFrame.snapshot);
-        currentFrame = undefined;
-        markIdle();
-        void flushPose();
+      currentWorker.onerror = (event) => {
+        const action = status === "loading" ? loadingText.replace(/…$/, "") : "Running the detector";
+        failWorker(`${action} failed.${event.message ? ` ${event.message}` : ""}`);
       };
       send({
         type: "init",
@@ -1013,8 +1007,12 @@
         backend,
       });
     } catch (cause) {
+      if (disposed || request !== modelGeneration) return;
+      worker?.terminate();
+      worker = undefined;
       status = "error";
-      error = cause instanceof Error ? cause.message : String(cause);
+      const detail = cause instanceof Error ? cause.message : String(cause);
+      error = `${loadingText.replace(/…$/, "")} failed. ${detail}`;
     }
   }
 
@@ -1890,6 +1888,7 @@
         {#if videoStorageError}<div class="error" role="status">{videoStorageError}</div>{/if}
         {#if status === "error"}<div class="error" role="alert">
             <p>{error}</p>
+            <p>The detector requires WebGPU. CPU inference is disabled.</p>
             <button class="small" onclick={loadModel}>Reload detector</button>
           </div>{/if}
       </section>

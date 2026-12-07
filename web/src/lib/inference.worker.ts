@@ -56,51 +56,59 @@ async function download(
 ): Promise<Uint8Array> {
   const response = await fetch(url);
   if (!response.ok)
-    throw new Error(
-      `Model download failed (${response.status}). Add the detector files described in web/README.md.`,
-    );
-  if (!response.body) return new Uint8Array(await response.arrayBuffer());
+    throw new Error(`The model server returned HTTP ${response.status}.`);
+  if (!response.body) throw new Error("The model response has no body.");
+  // The manifest gives the decoded byte count. Copy directly into the final
+  // buffer so the phone never has to hold a second complete copy of the model.
+  const bytes = new Uint8Array(expectedBytes);
   const reader = response.body.getReader();
-  const chunks: Uint8Array[] = [];
   let received = 0;
-  const total = Number(response.headers.get("content-length")) || expectedBytes;
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    chunks.push(value);
-    received += value.length;
-    send({ type: "progress", fraction: Math.min(1, received / total), stage });
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (received + value.length > expectedBytes) {
+        await reader.cancel();
+        throw new Error("The model is larger than the size in the detector configuration.");
+      }
+      bytes.set(value, received);
+      received += value.length;
+      send({ type: "progress", fraction: received / expectedBytes, stage });
+    }
+  } finally {
+    reader.releaseLock();
   }
-  const result = new Uint8Array(received);
-  let offset = 0;
-  for (const chunk of chunks) {
-    result.set(chunk, offset);
-    offset += chunk.length;
-  }
-  return result;
+  if (received !== expectedBytes)
+    throw new Error(`The model download returned ${received} of ${expectedBytes} expected bytes.`);
+  return bytes;
 }
 
 async function loadStage(
   baseUrl: string,
   variant: ModelVariant,
   label: string,
+  step: (message: string) => void,
 ): Promise<Stage> {
+  step(`Downloading the ${label.toLowerCase()} model`);
   const bytes = await download(
     new URL(`models/${variant.file}`, baseUrl).href,
     variant.bytes,
     label,
   );
-  const digest=crypto.subtle.digest('SHA-256',bytes.buffer as ArrayBuffer);
+  const digest = await crypto.subtle.digest("SHA-256", bytes.buffer as ArrayBuffer);
+  step(`Creating the ${label.toLowerCase()} session`);
   const session = await ort.InferenceSession.create(bytes, {
     executionProviders: [backend],
     graphOptimizationLevel: "all",
   });
+  step(`Preparing image processing for the ${label.toLowerCase()}`);
   const canvas = new OffscreenCanvas(variant.size, variant.size);
   const context = canvas.getContext("2d", { willReadFrequently: true });
   if (!context)
     throw new Error(
       "This browser does not support offscreen image processing.",
     );
+  step(`Warming up the ${label.toLowerCase()}`);
   const input = new ort.Tensor(
     "float32",
     new Float32Array(3 * variant.size ** 2),
@@ -116,6 +124,7 @@ async function loadStage(
   } finally {
     input.dispose();
   }
+  if (preprocessing === "gpu") step(`Compiling WebGPU shaders for the ${label.toLowerCase()}`);
   const gpu =
     preprocessing === "gpu"
       ? await (
@@ -123,7 +132,7 @@ async function loadStage(
         ).GpuPreprocessor.create(await ort.env.webgpu.device)
       : undefined;
   const identity={file:variant.file,size:variant.size,bytes:bytes.length,
-    sha256:[...new Uint8Array(await digest)].map(v=>v.toString(16).padStart(2,'0')).join('')};
+    sha256:[...new Uint8Array(digest)].map(v=>v.toString(16).padStart(2,'0')).join('')};
   return { session, variant, canvas, context, gpu,identity };
 }
 
@@ -253,6 +262,11 @@ function maskCubeBoxes(bitmap: ImageBitmap, boxes: Box[]) {
 }
 
 scope.onmessage = async ({ data }) => {
+  let startupStep = "";
+  const step = (message: string) => {
+    startupStep = message;
+    send({ type: "initializing", step: message });
+  };
   try {
     if (data.type === "init") {
       manifest = data.manifest;
@@ -261,12 +275,22 @@ scope.onmessage = async ({ data }) => {
         data.preprocessing ?? (backend === "webgpu" ? "gpu" : "cpu");
       if (backend !== "webgpu" && preprocessing === "gpu")
         throw new Error("GPU preprocessing requires the WebGPU backend.");
+      let adapter: GPUAdapter | undefined;
+      if (backend === "webgpu") {
+        step("Checking WebGPU in the detector worker");
+        if (!navigator.gpu)
+          throw new Error("This browser does not expose WebGPU to the detector worker.");
+        adapter = (await navigator.gpu.requestAdapter()) ?? undefined;
+        if (!adapter) throw new Error("The browser did not provide a WebGPU adapter to the detector worker.");
+      }
       // Load only one runtime per worker. The CPU-only build avoids the WebGPU
       // Asyncify runtime and uses the dedicated SIMD/pthread WASM binary.
+      step(backend === "webgpu" ? "Loading the WebGPU runtime" : "Loading the CPU runtime");
       ort =
         backend === "wasm"
           ? await import("onnxruntime-web/wasm")
           : await import("onnxruntime-web/webgpu");
+      if (adapter) ort.env.webgpu.adapter = adapter;
       const variant = manifest.variants.find((item) => item.size === data.size);
       if (!variant)
         throw new Error("This pose input size has not been exported.");
@@ -276,8 +300,8 @@ scope.onmessage = async ({ data }) => {
         self.crossOriginIsolated,
         navigator.hardwareConcurrency,
       );
-      bbox = await loadStage(data.baseUrl, manifest.bbox, "Cube detector");
-      pose = await loadStage(data.baseUrl, variant, "Pose detector");
+      bbox = await loadStage(data.baseUrl, manifest.bbox, "Cube detector", step);
+      pose = await loadStage(data.baseUrl, variant, "Pose detector", step);
       tracker.reset();
       send({
         type: "ready",
@@ -447,9 +471,10 @@ scope.onmessage = async ({ data }) => {
       },
     });
   } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
     send({
       type: "error",
-      message: error instanceof Error ? error.message : String(error),
+      message: startupStep ? `${startupStep} failed. ${message}` : message,
     });
   } finally {
     if (data.type === "frame") data.bitmap.close();
