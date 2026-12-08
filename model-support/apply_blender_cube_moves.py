@@ -31,7 +31,7 @@ import sys
 import tempfile
 import time
 from collections.abc import Callable, Iterable, Iterator
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from itertools import chain, permutations, product
 from pathlib import Path
 
@@ -397,6 +397,8 @@ LOCAL_ROTATIONAL_BLUR_FRACTION_RANGE = (1.00, 1.50)
 MAX_LOCAL_ROTATIONAL_BLUR_DEGREES = 30.0
 HAND_LOCAL_ROTATIONAL_BLUR_FRACTION = 0.50
 DEFAULT_DEGRADE_PROBABILITY = 0.85
+WHITE_BALANCE_TEMPERATURE_RANGE = (2400.0, 20000.0)
+WHITE_BALANCE_TINT_RANGE = (-100.0, 120.0)
 DEGRADE_GAUSSIAN_BLUR_PROBABILITY = 0.35
 DEGRADE_MOTION_BLUR_PROBABILITY = 0.0  # Native Cycles animation supplies motion blur.
 DEGRADE_NOISE_PROBABILITY = 0.45
@@ -1616,14 +1618,17 @@ def configure_world_lighting(
     temperature_range: tuple[float, float],
     color_tint: tuple[float, float, float] | None = None,
     tint_amount: float = 0.0,
+    *,
+    rng: random.Random | None = None,
 ) -> dict[str, object]:
     world = bpy.context.scene.world or bpy.data.worlds.new("SyntheticDataWorld")
     bpy.context.scene.world = world
-    strength = random.uniform(*strength_range)
-    temperature_kelvin = random.uniform(*temperature_range)
+    uniform = rng.uniform if rng is not None else random.uniform
+    strength = uniform(*strength_range)
+    temperature_kelvin = uniform(*temperature_range)
     temperature_color = kelvin_to_rgb(temperature_kelvin)
     tint = blend_light_color(temperature_color, color_tint, tint_amount)
-    color = tuple(channel * random.uniform(0.92, 1.08) for channel in tint)
+    color = tuple(channel * uniform(0.92, 1.08) for channel in tint)
     world.color = tuple(strength * channel for channel in color)
 
     # Cycles and Eevee use the node background when nodes are enabled. Set both
@@ -1973,6 +1978,48 @@ def randomize_light(background_randomization: dict[str, object] | None = None) -
         "color": primary["color"],
         "size": primary["size"],
         "size_y": primary["size_y"],
+    }
+
+
+def apply_dark_warm_backlighting(target: Vector, rng: random.Random) -> dict[str, object]:
+    """Put the dominant daylight behind the cube, with weak warm overhead fill."""
+    clear_scene_lights()
+    # Use the final camera position so the window stays behind the subject
+    # when the camera moves to the far side of the table.
+    behind = target - get_camera().matrix_world.translation
+    behind.z = 0.0
+    behind.normalize()
+    right = Vector((-behind.y, behind.x, 0.0))
+    side = rng.choice((-1, 1))
+    window_location = target + behind * rng.uniform(5.5, 7.5) + right * side * rng.uniform(2.5, 4.0)
+    window_location.z += rng.uniform(3.0, 4.4)
+    window = add_light_source(
+        "window_backlight", "AREA", window_location, target,
+        rng.uniform(1300.0, 2200.0), rng.uniform(5400.0, 7200.0),
+        size=rng.uniform(4.0, 6.0), size_y=rng.uniform(4.5, 6.5),
+    )
+    ceiling_location = target - behind * rng.uniform(1.4, 2.4) - right * side * rng.uniform(0.3, 1.3)
+    ceiling_location.z += rng.uniform(3.7, 4.8)
+    ceiling = add_light_source(
+        "warm_ceiling_fill", "AREA", ceiling_location, target,
+        rng.uniform(95.0, 185.0), rng.uniform(2500.0, 3200.0),
+        size=rng.uniform(2.5, 4.0), size_y=rng.uniform(2.5, 4.0),
+    )
+    world = configure_world_lighting((0.007, 0.025), (3500.0, 4500.0), rng=rng)
+    exposure = rng.uniform(-1.2, -0.65)
+    bpy.context.scene.view_settings.exposure = exposure
+    bpy.context.view_layer.update()
+    return {
+        "mode": "dark_warm_backlight",
+        "setup": "window_backlight",
+        "source_count": 2,
+        "sources": [window, ceiling],
+        "conditions": ["window_backlight", "warm_ceiling_fill", "low_ambient"],
+        "temperature_profile": {"name": "dark_warm_backlight"},
+        "sunlight_window": {"enabled": True, "effect": "soft_daylight_backlight"},
+        "world": world,
+        "exposure": exposure,
+        **{key: window[key] for key in ("type", "location", "target", "energy", "temperature_kelvin", "color", "size", "size_y")},
     }
 
 
@@ -7113,6 +7160,22 @@ def write_yolo_segmentation_label(
     return len(lines)
 
 
+@contextmanager
+def camera_white_balance(scene: bpy.types.Scene, temperature: float, tint: float):
+    """Temporarily apply Blender's scene-linear white balance before the view transform."""
+    settings = scene.view_settings
+    if not hasattr(settings, "use_white_balance"):
+        raise RuntimeError("Camera white balance requires a Blender version with Color Management White Balance.")
+    saved = (settings.use_white_balance, settings.white_balance_temperature, settings.white_balance_tint)
+    try:
+        settings.white_balance_temperature = temperature
+        settings.white_balance_tint = tint
+        settings.use_white_balance = True
+        yield
+    finally:
+        settings.use_white_balance, settings.white_balance_temperature, settings.white_balance_tint = saved
+
+
 def render_png(path: Path) -> None:
     """Publish a still only after Blender has successfully written it."""
     path = path.resolve()
@@ -9968,6 +10031,8 @@ def generate_dataset(
     min_visible_sticker_pixels: float | None = None,
     min_sticker_pixel_coverage: float = DEFAULT_MIN_STICKER_PIXEL_COVERAGE,
     write_mask_previews: bool = True,
+    white_balance_probability: float = 0.0,
+    dark_warm_backlight_probability: float = 0.0,
 ) -> None:
     batch_started = time.perf_counter()
     if (width, height) not in RFDETR_KEYPOINT_DATASET_RESOLUTIONS:
@@ -10330,7 +10395,23 @@ def generate_dataset(
             )
 
         motion_setup_started = time.perf_counter()
+        white_balance = None
+        if white_balance_probability:
+            # Keep seeded scene and motion draws independent of this augmentation.
+            wb_rng = random.Random(f"{ACTIVE_RANDOM_SEED}:white-balance:{sample_index}")
+            if wb_rng.random() < white_balance_probability:
+                # Balance draws on either side of daylight. Even steps in
+                # reciprocal temperature avoid crowding the high-temperature end.
+                temperature_limit = wb_rng.choice(WHITE_BALANCE_TEMPERATURE_RANGE)
+                white_balance = {
+                    "temperature": 1.0 / wb_rng.uniform(1.0 / 6500.0, 1.0 / temperature_limit),
+                    "tint": wb_rng.uniform(*WHITE_BALANCE_TINT_RANGE),
+                }
         try:
+            if dark_warm_backlight_probability:
+                light_rng = random.Random(f"{ACTIVE_RANDOM_SEED}:dark-warm-backlight:{sample_index}")
+                if light_rng.random() < dark_warm_backlight_probability:
+                    light_randomization = apply_dark_warm_backlighting(Vector(cube_pose["translation"]), light_rng)
             localized_blur_object_axes = layer_turn_blur_object_axes(
                 layer_state,
                 cube_pose,
@@ -10358,7 +10439,9 @@ def generate_dataset(
                 capture = RenderedVisibility(bpy.context.scene) if label_raycasts == "render" else nullcontext(None)
                 with capture as rendered_visibility:
                     render_started = time.perf_counter()
-                    render_png(image_path)
+                    balance = camera_white_balance(bpy.context.scene, **white_balance) if white_balance else nullcontext()
+                    with balance:
+                        render_png(image_path)
                     render_finished = time.perf_counter()
                     render_seconds = render_finished - render_started
                     print(f"[{stem}] RGB rendered in {render_seconds:.2f}s; preparing labels...", flush=True)
@@ -10493,6 +10576,7 @@ def generate_dataset(
             "desk_no_hands": desk_no_hands,
             "sticker_materials": sticker_materials,
             "cube_rotational_blur": rotational_blur,
+            "camera_white_balance": white_balance,
             "camera_degradation": camera_degradation,
             "hands": hand_randomization,
             "hand_attempts": hand_attempts,
@@ -10633,6 +10717,14 @@ def cli_args() -> argparse.Namespace:
         help="Probability of applying post-render blur, noise, rescale softness, and video codec artifacts.",
     )
     parser.add_argument(
+        "--white-balance-probability", type=float, default=0.0,
+        help="Probability of applying scene-linear camera white balance (default: off).",
+    )
+    parser.add_argument(
+        "--dark-warm-backlight-probability", type=float, default=0.0,
+        help="Probability of using daylight backlighting with weak warm ceiling fill (default: off).",
+    )
+    parser.add_argument(
         "--mixed-lighting-probability",
         type=float,
         default=DEFAULT_MIXED_LIGHTING_PROBABILITY,
@@ -10663,7 +10755,10 @@ def cli_args() -> argparse.Namespace:
     args = parser.parse_args(argv[argv.index("--") + 1 :] if "--" in argv else [])
     if not 0.0 <= args.mixed_lighting_probability <= 1.0:
         parser.error("--mixed-lighting-probability must be between 0 and 1")
-    for name in ("cube_rotational_blur_probability", "degrade_probability", "rolling_shutter_probability"):
+    for name in (
+        "cube_rotational_blur_probability", "degrade_probability", "rolling_shutter_probability",
+        "white_balance_probability", "dark_warm_backlight_probability",
+    ):
         if not 0 <= getattr(args, name) <= 1:
             parser.error(f"--{name.replace('_', '-')} must be between 0 and 1")
     if not 0 < args.rolling_exposure_fraction[0] <= args.rolling_exposure_fraction[1] <= 1:
@@ -10713,6 +10808,8 @@ def main() -> None:
         min_visible_sticker_pixels=args.min_visible_sticker_pixels,
         min_sticker_pixel_coverage=args.min_sticker_pixel_coverage,
         write_mask_previews=not args.no_mask_previews,
+        white_balance_probability=args.white_balance_probability,
+        dark_warm_backlight_probability=args.dark_warm_backlight_probability,
     )
 
 

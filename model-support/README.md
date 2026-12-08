@@ -69,6 +69,35 @@ strong color casts, and mixed keys and fills. Mixed lighting defaults to 35%
 and can be adjusted with `--mixed-lighting-probability`. Exposure, ambient
 strength, and the relative color temperature of nearby lights also vary.
 
+Pass `--dark-warm-backlight-probability 0.15` to use the dim backlit room for
+about 15% of renders. This profile places a broad daylight source behind and
+to one side of the cube relative to the camera. A faint 2500–3200 K ceiling
+light illuminates the near side, with low ambient light and reduced exposure.
+The default probability is zero. The profile is recorded in metadata as
+`light.mode: dark_warm_backlight`.
+
+### Camera white balance
+
+Pass `--white-balance-probability 0.5` to apply white balance to half of the
+training renders on average. The default is off. This uses Blender's Color
+Management White Balance before the display transform, with temperature sampled
+from 2400 to 20,000 K and tint from −100 to 120. Per-image metadata records the settings
+under `camera_white_balance`. The scene lights and label geometry are independent
+of these settings.
+
+To compare an unaugmented control with separate temperature and tint changes,
+export a gallery at the native 192×192 dataset resolution:
+
+```sh
+blender model-support/synthetic-assets/cube.blend --background \
+  --python model-support/render_white_balance_samples.py -- --backend METAL
+```
+
+Use `CPU`, `CUDA`, or `OPTIX` in place of `METAL` as appropriate. Each row uses
+the same render buffer and pose labels. The preview disables motion blur and
+post-render camera degradation to isolate white balance. It writes
+`comparison.png` and individual PNGs under `model-support/runs/white-balance-preview/`.
+
 ## Label real solve footage
 
 Start the web dev server from the repository root:

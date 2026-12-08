@@ -342,10 +342,18 @@ def build_parser() -> argparse.ArgumentParser:
         "--resume",
         type=Path,
         default=None,
-        help="Resume an interrupted run from its weights/last.pt checkpoint.",
+        help="Resume from weights/last.pt, reusing the prepared dataset in --workdir if present.",
+    )
+    parser.add_argument(
+        "--reuse-dataset",
+        action="store_true",
+        help="Use the existing --workdir/dataset/data.yaml and keep its train/validation split.",
     )
     parser.add_argument("--epochs", type=int, default=100)
-    parser.add_argument("--imgsz", "--resolution", type=int, default=288)
+    parser.add_argument(
+        "--imgsz", "--resolution", type=int, default=192,
+        help="Training image size in pixels (default: %(default)s).",
+    )
     parser.add_argument(
         "--batch",
         type=parse_batch,
@@ -371,20 +379,27 @@ def main() -> None:
     if args.batch <= 0 and args.batch != -1:
         parser.error("--batch must be -1, a positive integer, or a fraction between 0 and 1")
 
-    source_dirs = [
-        path
-        for group in (args.source_dir_groups or [[SUPPORT_ROOT / "data/synthetic_cube_dataset"]])
-        for path in group
-    ]
-    class_names = resolve_class_names(source_dirs, args.class_names)
-    data_yaml = write_dataset(
-        source_dirs,
-        args.workdir / "dataset",
-        args.val_fraction,
-        args.seed,
-        args.pose_subdir,
-        class_names,
-    )
+    dataset_dir = args.workdir / "dataset"
+    if args.reuse_dataset or (args.resume is not None and dataset_dir.is_dir()):
+        data_yaml = dataset_dir / "data.yaml"
+        if not data_yaml.is_file():
+            raise FileNotFoundError(f"Prepared dataset is missing {data_yaml}")
+        print(f"Reusing prepared dataset: {data_yaml}")
+    else:
+        source_dirs = [
+            path
+            for group in (args.source_dir_groups or [[SUPPORT_ROOT / "data/synthetic_cube_dataset"]])
+            for path in group
+        ]
+        class_names = resolve_class_names(source_dirs, args.class_names)
+        data_yaml = write_dataset(
+            source_dirs,
+            dataset_dir,
+            args.val_fraction,
+            args.seed,
+            args.pose_subdir,
+            class_names,
+        )
     if args.prepare_only:
         return
     train(data_yaml, args.workdir / "runs", args)
