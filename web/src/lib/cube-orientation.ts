@@ -91,6 +91,14 @@ const rotationWords=(()=>{
  return words;
 })();
 
+/** Setup after the entered scramble. The first observed basis is implicit in
+ * the on-screen moves, but an external player starts in the scramble basis. */
+export function initialGripMoves(rows: readonly ProjectedCubeFrame[], view: Quaternion): readonly string[] {
+  if (!rows.length) return [];
+  const basis = displayCubeBasis(multiply(view, rows[0].pose.rotation));
+  return rotationWords.get(basis)!;
+}
+
 export interface ReorientedMoveStep { frame:number; moves:string[]; rotation:boolean }
 export interface DisplayMoveToken { frame:number;move:string;rotation:boolean }
 /** Frame batches carry timing, not visual grouping. Merge adjacent matching

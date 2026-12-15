@@ -7,7 +7,7 @@ import type { CubeStateSnapshot } from "./cube-colors";
 import { axisAngle, multiply, poseSurfaces, rotate } from "./cube-motion";
 import type { CubePose, CubeSurface, Quaternion, V3 } from "./cube-motion";
 import type { MoveStep } from "./move-search-types";
-import { CAMERA_ORIENTATION, displayCubeBasis, reorientedCubePose, reorientedMove, reorientedMoveTimeline, rotateCubeView } from "./cube-orientation";
+import { CAMERA_ORIENTATION, displayCubeBasis, displayMoveTokens, initialGripMoves, reorientedCubePose, reorientedMove, reorientedMoveTimeline, rotateCubeView } from "./cube-orientation";
 
 const initial=stateAtFrame(buildColorTimeline("",[]),0,true)!;
 // Orthographic isometric reference for notation, not a renderer camera preset.
@@ -31,6 +31,24 @@ function relabel(state:CubeStateSnapshot,basis:number):CubeStateSnapshot {
  orientations.face_permutations[basis].forEach((target,source)=>{colors[target]=state.colors[source];stickers[target]=state.stickers[source];});
  return {colors,stickers,moves:[]};
 }
+
+test("opening grip replays displayed moves after the scramble in all 24 orientations", () => {
+  const original = stateAtFrame(buildColorTimeline("R U F'", []), 0, true)!;
+  const steps = [step(1, ["F"]), step(2, ["U'"]), step(3, ["R'"])];
+  const rows = [0, 1, 2, 3].map(frame => ({frame, pose: pose()}));
+  assert.deepEqual(initialGripMoves([], CAMERA_ORIENTATION), []);
+  for (let basis = 0; basis < 24; basis++) {
+    const view = multiply(multiply(camera, quaternion(basis)), inverse(camera));
+    const grip = initialGripMoves(rows, view);
+    const moves = displayMoveTokens(reorientedMoveTimeline(rows, steps, view)).map(t => t.move);
+    const replay = (sequence: readonly string[]) =>
+      sequence.reduce((state, move) => applyCubeMove(state, move, []), original);
+    if (basis === orientations.identity_index) assert.deepEqual(grip, []);
+    else assert.notDeepEqual(replay(moves).stickers, relabel(initial, basis).stickers);
+    assert.deepEqual(replay(grip).stickers, relabel(original, basis).stickers);
+    assert.deepEqual(replay([...grip, ...moves]).stickers, relabel(initial, basis).stickers);
+  }
+});
 
 test("notation chooses U nearest display-up and balances F down-left with R down-right",()=>{
  const normals:V3[]=[[1,0,0],[-1,0,0],[0,1,0],[0,-1,0],[0,0,1],[0,0,-1]];

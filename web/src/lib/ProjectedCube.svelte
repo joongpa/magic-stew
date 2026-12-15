@@ -2,7 +2,7 @@
   import { onMount, untrack } from "svelte";
   import { layerTransition } from "./cube-motion";
   import type { CubePose, Quaternion } from "./cube-motion";
-  import { CAMERA_ORIENTATION, displayMoveTokens, reorientedCubePose, reorientedMoveTimeline } from "./cube-orientation";
+  import { CAMERA_ORIENTATION, displayMoveTokens, initialGripMoves, reorientedCubePose, reorientedMoveTimeline } from "./cube-orientation";
   import { dragCubeView, nudgeCubeView } from "./cube-drag";
   import type { CubeDragKind, DragPoint } from "./cube-drag";
   import type { MoveStep } from "./move-search-types";
@@ -22,6 +22,18 @@
     ? reorientedMoveTimeline(timeline,steps,orientation,{fps:sourceFps})
     : steps.map(step=>({frame:step.frame_index,moves:step.state_moves,rotation:false})));
   const moveTokens=$derived(displayMoveTokens(reorientedMoves));
+  const setup = $derived(initialGripMoves(timeline, orientation));
+  const algorithm = $derived([...setup, ...moveTokens.map(token => token.move)].join(' '));
+  let copyResult = $state<{algorithm: string; message: string}>();
+  async function copyAlgorithm() {
+    const value = algorithm;
+    try {
+      await navigator.clipboard.writeText(value);
+      copyResult = {algorithm: value, message: "Copied"};
+    } catch {
+      copyResult = {algorithm: value, message: "Select the setup and moves to copy them manually."};
+    }
+  }
   let surface:HTMLDivElement,orbitRadius=$state(0),hoverRoll=$state(false);
   let drag=$state.raw<{pointer:number;kind:CubeDragKind;start:DragPoint;view:Quaternion;cx:number;cy:number;radius:number}>();
   let dragAnimation=0,pendingOrientation:Quaternion|undefined;
@@ -122,11 +134,19 @@
     <div class="cube-orientation-moves" aria-label="Moves and rotations">
       <strong>{solved ? "Full reconstruction" : "Partial reconstruction"}</strong>
       {#if timeline.length}<span class="cube-notation-standard" aria-label="Move notation axes: U up, F down-left, R down-right">Notation axes: U ↑ · F ↙ · R ↘</span>{/if}
+      {#if timeline.length && moveTokens.length}
+        <div class="cube-notation-standard">Initial grip after scramble <strong>{setup.join(" ") || "No rotation"}</strong></div>
+      {/if}
       {#each moveTokens as token}
         <span class:current={token.frame===activeMoveFrame} class:future={token.frame>sourceFrame}
           title={token.rotation?"Cube rotation from tracked orientation":undefined}
           aria-current={token.frame===activeMoveFrame?"step":undefined}>{token.move}</span>
       {:else}<span>Hold</span>{/each}
+      {#if moveTokens.length}
+        <div class="cube-notation-standard"><button type="button" class="small" onclick={copyAlgorithm}>Copy reconstruction</button>
+          <span role="status">{copyResult?.algorithm === algorithm ? copyResult.message : ""}</span>
+        </div>
+      {/if}
     </div>
   {/if}
 </section>
