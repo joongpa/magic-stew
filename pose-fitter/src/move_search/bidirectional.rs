@@ -1,6 +1,8 @@
 //! Post-fitting, cooperative two-frontier search over the existing mechanical
 //! rows. End-frame solved colors constrain the reverse frontier, never a known
 //! solution sequence. Reverse ties use predecessor-frame color evidence.
+mod inference;
+use inference::{has_layer_turn, Inference};
 use super::{
     cube::Tables,
     frontier::{self, Choice, SavedStep, Stats, Step},
@@ -200,6 +202,7 @@ pub(super) struct Bidirectional {
     backward_meetings: HashMap<Context, usize>,
     events: Vec<usize>,
     backward_status: &'static str,
+    inference: Option<Inference>,
 }
 
 fn root(state: Vec<u8>, depth: usize) -> Node {
@@ -241,9 +244,11 @@ fn held_step(frames: &[Prepared], index: usize, cue: Option<usize>) -> Step {
     step
 }
 impl Bidirectional {
-    pub(super) fn has_winner(&self)->bool {self.winner.is_some()}
-    /// Start of the last corroborated cluster of flat solved views. This is the
-    /// same boundary evidence used by the standalone Python search; no inference.
+    pub(super) fn has_winner(&self) -> bool {
+        self.winner.is_some() || self.inference.as_ref().is_some_and(|s| s.solution.is_some())
+    }
+    /// Start of the last corroborated cluster of flat solved views.
+    /// Inference also requires this cluster to agree with the visible tail.
     pub(super) fn new(t: &Tables, c: &Config, frames: &[Prepared]) -> Option<Self> {
         let colors = t.colors(&c.scramble).ok()?;
         let color_ids: Vec<_> = colors
@@ -252,6 +257,8 @@ impl Bidirectional {
             .collect();
         let goals = t.solved_seeds(&c.scramble).ok()?;
         let mut cluster: Vec<usize> = vec![];
+        let mut last_clear = None;
+        let mut conflicts = 0;
         let max_gap = (0.15 * c.fps).round().max(2.) as usize;
         for index in (0..frames.len()).rev() {
             let p = &frames[index];
@@ -267,23 +274,41 @@ impl Bidirectional {
             if p.held || p.geometry_flagged {
                 continue;
             }
+            let mut best = f64::INFINITY;
             let solved_view = p
                 .geometries
                 .iter()
-                .filter(|g| g.index < 6 && g.shape.axis.is_none() && g.observations.len() >= 12)
+                .filter(|g| inference::flat(g))
                 .any(|g| {
-                    goals
-                        .iter()
-                        .any(|state| frontier::anchor_color(t, g, state, &color_ids) <= 0.1)
+                    goals.iter().any(|state| {
+                        let cost = frontier::anchor_color(t, g, state, &color_ids);
+                        best = best.min(cost);
+                        cost <= 0.1
+                    })
                 });
             if solved_view {
                 cluster.push(index);
             }
+            if c.infer_scramble && best.is_finite() {
+                last_clear.get_or_insert(p.frame);
+                conflicts = if best > 0.15 { conflicts + 1 } else { 0 };
+                if conflicts >= 2 && !cluster.is_empty() {
+                    break;
+                }
+            }
         }
-        if cluster.len() < 2 {
-            return None;
-        }
-        let length = cluster.last().copied()? + 1;
+        if cluster.len() < 2 { return None; }
+        let anchor = if c.infer_scramble {
+            // A partially visible face can look solved before the last turn.
+            // Only trim the stationary tail of the final solved episode.
+            let latest = cluster[0];
+            if last_clear? - frames[latest].frame > max_gap { return None; }
+            let start = inference::stationary_boundary(frames[..=latest].iter().rev())?;
+            cluster.into_iter().take_while(|&i| frames[i].frame >= start).last()?
+        } else {
+            *cluster.last()?
+        };
+        let length = anchor + 1;
         let mut search = Self {
             sides: [Side::default(), Side::default()],
             stats: Stats::default(),
@@ -296,8 +321,14 @@ impl Bidirectional {
             backward_meetings: HashMap::new(),
             events: vec![],
             backward_status: "running",
+            inference: c.infer_scramble.then(|| Inference::new(&frames[..length])),
         };
         for goal in goals {
+            if c.infer_scramble && !frames[anchor].geometries.iter().any(|g| {
+                inference::flat(g) && frontier::anchor_color(t, g, &goal, &search.color_ids) <= 0.15
+            }) {
+                continue;
+            }
             if let Some(id) =
                 search.sides[1].offer(root(goal, length), 1, length, &mut search.stats)
             {
@@ -337,6 +368,10 @@ impl Bidirectional {
                             }) {
                                 endpoints.push(closest.index);
                             }
+                        } else if self.inference.is_some() {
+                            // At the unknown opening there is no known sticker
+                            // permutation to select a single camera basis.
+                            endpoints.extend(variants.iter().map(|g| g.index));
                         } else if p.rotation_limit.is_some() {
                             if let Some(best) = variants.iter().min_by(|a, b| {
                                 frontier::anchor_color(t, a, &t.identity, &self.color_ids)
@@ -431,7 +466,7 @@ impl Bidirectional {
             for (target, &source) in row.sources.iter().enumerate() {
                 state[source] = node.context.state[target];
             }
-            if row.before.is_none() && state != t.identity {
+            if self.inference.is_none() && row.before.is_none() && state != t.identity {
                 continue;
             }
             let Some(step) =
@@ -455,6 +490,11 @@ impl Bidirectional {
                 continue;
             }
             let g = p.geometry(row.after).unwrap();
+            if self.inference.is_some() && index + 1 == self.length &&
+                !inference::agrees(t, p, g, &node.context.state, &self.color_ids).unwrap_or(false)
+            {
+                continue;
+            }
             let rank = [
                 step.state_score,
                 earlier_color,
@@ -493,20 +533,37 @@ impl Bidirectional {
         }
         let direction = 1;
         for _ in 0..budget {
-            self.sides[1].widen(c, 1, self.length, &mut self.stats, &mut self.events);
-            self.sides[1].clean();
-            if self.sides[1].pending.is_empty() {
-                self.backward_status = "exhausted";
-                break;
+            if self.inference.is_none() {
+                self.sides[1].widen(c, 1, self.length, &mut self.stats, &mut self.events);
+                self.sides[1].clean();
+                if self.sides[1].pending.is_empty() {
+                    self.backward_status = "exhausted";
+                    break;
+                }
             }
             if self.stats.evaluated_states >= c.state_limit {
                 self.backward_status = "state_limit";
                 break;
             }
-            let id = self.sides[1].pending.pop().unwrap().id;
+            let id = if let Some(inference) = &mut self.inference {
+                let Some(entry) = inference.next(&mut self.sides[1], frames, &mut self.reverse_rows) else {
+                    self.backward_status = "exhausted";
+                    break;
+                };
+                entry.id
+            } else {
+                self.sides[1].pending.pop().unwrap().id
+            };
             let node = self.sides[1].nodes[id].clone();
             self.sides[1].nodes[id].expanded = true;
             if node.context.depth == 0 {
+                if self.inference.is_some() {
+                    if let Some(scramble) = self.infer_opening(t, frames, id, c.fps) {
+                        self.inference.as_mut().unwrap().solution = Some((id, scramble));
+                        self.backward_status = "solved";
+                        return;
+                    }
+                }
                 continue;
             }
             self.stats.evaluated_states += 1;
@@ -538,6 +595,18 @@ impl Bidirectional {
                 self.stats.attempted_transitions += 1;
                 let Candidate { choice, rank } = candidate;
                 let mut step = choice.step;
+                if let Some(inference) = &self.inference {
+                    if inference.held(p) && has_layer_turn(&step.state_moves) { continue; }
+                    // Check the opening edge before a tilted, unreachable fit
+                    // can displace another candidate with the same move.
+                    if let Some(first) = p.previous.filter(|&j| !p.held && frames[j].previous.is_none()) {
+                        let held = inference.held(&frames[first]);
+                        let rows = self.rows(t, frames, first, choice.cue);
+                        if !rows.iter().any(|batch| batch.scoring_indices.iter().any(|&i| {
+                            !held || !has_layer_turn(&batch.rows[i].moves)
+                        })) { continue; }
+                    }
+                }
                 let context = Context {
                     depth: if direction == 0 {
                         node.context.depth + 1
@@ -575,7 +644,14 @@ impl Bidirectional {
                 } else {
                     0.
                 };
-                let color_priority = if flagged {
+                let color_priority = if c.infer_scramble {
+                    // Compare entire suffixes at the same depth. Sparse frames
+                    // should not win just because they have fewer observations.
+                    let weight = step.color_match_count.min(12) as f64 / 12.;
+                    let cost = if p.held { 0. } else if flagged { 0.18 }
+                        else { weight * step.color_error + (1. - weight) * 0.18 };
+                    node.color_priority + cost + 0.005 * step.state_moves.len() as f64
+                } else if flagged {
                     node.color_priority
                 } else {
                     0.5 * step.color_error + penalty
@@ -588,7 +664,8 @@ impl Bidirectional {
                     MotionHistory::default()
                 };
                 let motion_penalty = motion.penalty(c.motion_cost_weight);
-                let priority = color_priority + motion_penalty;
+                let priority = color_priority + motion_penalty
+                    + if c.infer_scramble { 0.18 * rank[1] } else { 0. };
                 step.sibling_rank = sibling;
                 step.pose_flagged = flagged;
                 step.branch_cutoff_bypassed = unrestricted;
@@ -610,7 +687,7 @@ impl Bidirectional {
                     expanded: false,
                 };
                 let side = &mut self.sides[direction];
-                if !unrestricted && !preserve && admission > c.branch_widths[side.stage] {
+                if !c.infer_scramble && !unrestricted && !preserve && admission > c.branch_widths[side.stage] {
                     let key = (admission, context);
                     if side
                         .deferred
@@ -1177,6 +1254,79 @@ mod tests {
                         && s["orientation_symmetry_index"]
                             == serde_json::json!(c.step.orientation_symmetry_index)
                 ));
+        }
+    }
+    fn video(frames: Vec<Frame>, diagnostics: bool) -> serde_json::Value {
+        let mut engine = Engine::new(Config {
+            infer_scramble: true,
+            fps: 60.,
+            diagnostics,
+            resolve_orientation_ambiguity: true,
+            max_rotation_tps: Some(20.),
+            postprocess_identity_loops: true,
+            ..Config::default()
+        }).unwrap();
+        for (i, mut frame) in frames.into_iter().enumerate() {
+            frame.sequence = i;
+            frame.frame = i * 2;
+            engine.push(frame).unwrap();
+            engine.advance(1);
+            assert_eq!(engine.snapshot()["status"], "waiting_for_frames");
+        }
+        engine.end().unwrap();
+        finish(&mut engine, 1)
+    }
+
+    #[test]
+    fn video_only_setup_replays_without_a_known_scramble() {
+        let t = Tables::load();
+        for (opening, diagnostics) in [("R", true), ("x R", false)] {
+            let (_, mut frames) = inputs(opening);
+            // Keep the same center orientation through the final layer turn.
+            if opening == "x R" {
+                let (_, solved) = inputs("x");
+                frames[1..].fill(solved[0].clone());
+            }
+            frames.insert(0, frames[0].clone());
+            let result = video(frames, diagnostics);
+            assert_eq!(result["status"], "solved", "{opening}: {result}");
+            assert_eq!(result["search_direction"], "reverse");
+            let setup = result["inferred_scramble"].as_str().unwrap();
+            assert_eq!(t.colors(setup).unwrap(), t.colors(opening).unwrap());
+            let moves = result["steps"].as_array().unwrap().iter()
+                .flat_map(|s| s["state_moves"].as_array().unwrap())
+                .map(|s| s.as_str().unwrap()).collect::<Vec<_>>().join(" ");
+            let end = t.colors(&format!("{setup} {moves}")).unwrap();
+            assert!(t.solved(&t.identity, &end));
+            assert!(result["postprocess"]["error"].is_null());
+        }
+    }
+
+    #[test]
+    fn video_only_needs_both_boundaries_and_an_actual_solve() {
+        let (_, frames) = inputs("R");
+        for (clip, failure) in [
+            (vec![frames[0].clone(); 3], "no_solved_end"),
+            (frames.clone(), "no_supported_opening"),
+            (frames[1..].to_vec(), "no_supported_opening"),
+        ] {
+            let result = video(clip, false);
+            assert_eq!(result["status"], "exhausted");
+            assert_eq!(result["inference_failure"], failure);
+            assert!(result.get("inferred_scramble").is_none());
+        }
+    }
+
+    #[test]
+    fn video_only_is_explicit_and_cannot_use_a_scramble() {
+        let empty = Engine::new(Config::default()).unwrap();
+        assert_eq!(empty.snapshot()["status"], "already_solved");
+        for config in [
+            Config {scramble: "R".into(), ..Config::default()},
+            Config {bidirectional: true, ..Config::default()},
+            Config {turning_start_frame: Some(1), ..Config::default()},
+        ] {
+            assert!(Engine::new(Config {infer_scramble: true, ..config}).is_err());
         }
     }
 }

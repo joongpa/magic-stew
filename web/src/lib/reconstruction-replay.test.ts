@@ -57,13 +57,23 @@ test('new runs enable post-solve identity cleanup with a configurable segment me
  for(const postprocessColorTolerance of [-.01,1.01,Infinity,NaN])
   assert.throws(()=>createSearchConfig({scramble:'R U',postprocessColorTolerance}));
 });
-test('bidirectional workers buffer fitted frames without advancing until input closes',()=>{
+test('opening inference requires an explicit request with a blank video scramble',()=>{
+ const video=createSearchConfig({scramble:'   ',inferScramble:true,bidirectional:true});
+ assert.equal(video.scramble,'');
+ assert.equal(video.infer_scramble,true);
+ assert.equal(video.bidirectional,false);
+ assert.equal(createSearchConfig({scramble:''}).infer_scramble,undefined);
+ assert.equal(createSearchConfig({scramble:'R',bidirectional:true}).bidirectional,true);
+ for(const input of [{scramble:'R'},{scramble:'',camera:true},{scramble:'',openingHoldSeconds:.1}])
+  assert.throws(()=>createSearchConfig({...input,inferScramble:true}),/Opening inference/);
+});
+for(const config of [createSearchConfig({scramble:'R U',bidirectional:true}),
+ createSearchConfig({scramble:'',inferScramble:true})]){
+test((config.infer_scramble?'reverse':'bidirectional')+' workers buffer fitted frames without advancing until input closes',()=>{
  const requests:any[]=[],tasks:(()=>void)[]=[];
  const driver=new IncrementalSearch(request=>{requests.push(request);return {status:request.type==='end'?'running':'waiting_for_frames'};},
   {report:()=>{},error:e=>{throw e;},now:()=>0,
    schedule:((task:()=>void)=>{tasks.push(task);return tasks.length;}) as any,cancel:(()=>{}) as any});
- const config=createSearchConfig({scramble:'R U',bidirectional:true});
- assert.equal(config.bidirectional,true);
  driver.request({type:'init',config});
  driver.request({type:'frame',frame:{sequence:0}});
  driver.request({type:'frame',frame:{sequence:1}});
@@ -72,6 +82,7 @@ test('bidirectional workers buffer fitted frames without advancing until input c
  driver.request({type:'end'});assert.equal(tasks.length,1);
  tasks.shift()!();assert.equal(requests.at(-1).type,'advance');driver.dispose();
 });
+}
 test('both camera and uploaded-video forward search expand from the first available fit before input ends',()=>{
  for(const camera of [false,true]){
   const requests:any[]=[],tasks:(()=>void)[]=[];

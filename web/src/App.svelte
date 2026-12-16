@@ -233,6 +233,12 @@
   const videoReconstructing = $derived(sourceKind === "video" && !trimming && !reconstructionComplete);
   const reconstructionDuration = $derived(Math.max(0.001, solveEnd - solveStart));
   const reconstructionCoverage = $derived.by(() => {
+    if (moveSearch?.config.infer_scramble) {
+      // The video pass must finish before reverse search has an endpoint.
+      if (!searchResult?.ended) return Math.max(0, Math.min(reconstructionDuration, position - solveStart)) / 2;
+      const progress = searchResult.stats.furthest_frames / Math.max(1, searchResult.frames_received);
+      return reconstructionDuration * (1 + Math.min(1, progress)) / 2;
+    }
     const checked = searchResult?.color_progress;
     const reached = searchEnabled ? (checked ? checked.frame_index / (sourceFps || 30) : solveStart) : position;
     return Math.max(0, Math.min(reconstructionDuration, reached - solveStart));
@@ -283,7 +289,8 @@
   });
   const colorTimeline = $derived.by(() => {
     if (!searchResult || !moveSearch) return;
-    try { return buildColorTimeline(moveSearch.config.scramble,searchResult.steps); }
+    if (moveSearch.config.infer_scramble && !searchResult.inferred_scramble) return;
+    try { return buildColorTimeline(searchResult.inferred_scramble ?? moveSearch.config.scramble,searchResult.steps); }
     catch { return; }
   });
   const cubeSolved = $derived(searchResult?.status === "solved" || searchResult?.status === "already_solved");
@@ -434,13 +441,14 @@
     closeVideoExport();
     moveSearch?.dispose(); moveSearch = undefined; searchResult = undefined; searchError = "";
     if (timerCamera || activeTab === 'timer' || !searchEnabled || sourceKind === "none") return;
-    if (!initialScramble.trim()) { searchError = "Enter the initial scramble to start move search."; return; }
+    const inferScramble = sourceKind === "video" && !initialScramble.trim();
+    if (!inferScramble && !initialScramble.trim()) { searchError = "Enter the initial scramble to start move search."; return; }
     if(searchCleanup&&(!Number.isFinite(searchCleanupTolerance)||searchCleanupTolerance<0||searchCleanupTolerance>1)){
       searchError="Cleanup color tolerance must be between 0 and 1.";return;
     }
     const token = generation;
     const config = createSearchConfig({scramble:initialScramble,fps:sourceFps||30,camera:sourceKind==='camera',
-      openingHoldSeconds,diagnostics:searchDiagnostics,bidirectional:searchBidirectional&&sourceKind==="video",originSeconds:sourceKind==="video"?searchOriginTimestamp:0,
+      inferScramble,openingHoldSeconds:inferScramble?0:openingHoldSeconds,diagnostics:searchDiagnostics,bidirectional:searchBidirectional&&sourceKind==="video",originSeconds:sourceKind==="video"?searchOriginTimestamp:0,
       postprocessIdentityLoops:searchCleanup,postprocessColorTolerance:searchCleanup?searchCleanupTolerance:0.08,
       startSeconds:sourceKind==="video"?solveStart:undefined,endSeconds:sourceKind==="video"?solveEnd:undefined});
     const runId=recording.startRun(token,config,{policyVersion:POLICY_VERSION,appOrigin:location.origin,
@@ -645,7 +653,6 @@
   }
   async function beginReconstruction() {
     if (!fileSource || !trimming || videoPreviewLoading || busy || status !== "ready" || cropPreview || cropLoading) return;
-    if (searchEnabled && !initialScramble.trim()) { searchError = "Enter the initial scramble."; return; }
     const retryingCancelled = videoReconstructionCancelled;
     const token = generation; mediaError = ""; previewVersion++; busy = true;
     reconstructionStartedAt = performance.now();
@@ -1727,11 +1734,25 @@
               <strong>{searchResult?.steps.length ? "Partial reconstruction" : "Reconstruction stopped"}</strong>
               <span>No progress for 20 seconds.</span>
               {#if !searchResult?.steps.length}<span>No moves recovered.</span>{/if}
+            {:else if searchResult?.inference_failure}
+              <strong>Could not infer the starting state</strong>
+              <span>{searchResult.inference_failure === 'no_solved_end'
+                ? 'Include a clear view of the solved cube at the end, or enter a scramble.'
+                : 'Include the stationary cube before the first turn and keep it visible, or enter a scramble.'}</span>
             {:else if searchError || searchResult?.status === 'exhausted' || searchResult?.status === 'state_limit'}
               <strong>Reconstruction failed</strong>
               <span>{searchError || (searchResult?.status === 'state_limit' ? 'Search limit reached.' : 'No full reconstruction found.')}</span>
               <span>Partial reconstruction{searchResult?.steps.length ? ' retained.' : ' · No moves recovered.'}</span>
-            {:else if cubeSolved}<strong>Full reconstruction</strong>{/if}
+            {:else if cubeSolved}
+              <strong>{searchResult?.inferred_scramble ? "Inferred reconstruction" : "Full reconstruction"}</strong>
+              {#if searchResult?.inferred_scramble}
+                <details class="inferred-setup">
+                  <summary>Inferred starting state</summary>
+                  <p>Equivalent setup for replay. The original scramble may differ.</p>
+                  <code>{searchResult.inferred_scramble}</code>
+                </details>
+              {/if}
+            {/if}
           </div>
         {/if}
         <div class="viewer-toolbar">
@@ -1870,12 +1891,12 @@
           <div class="trim-times"><label>Start <input aria-label="Solve start time (seconds)" type="number" min="0" max={solveEnd} step="0.01" value={solveStart.toFixed(2)} disabled={videoPreviewLoading} onchange={e => changeTrim("start", Number(e.currentTarget.value), true)} /></label>
             <span>{timecode(solveStart)} → {timecode(solveEnd)}</span>
             <label>End <input aria-label="Solve end time (seconds)" type="number" min={solveStart} max={duration} step="0.01" value={solveEnd.toFixed(2)} disabled={videoPreviewLoading} onchange={e => changeTrim("end", Number(e.currentTarget.value), true)} /></label></div>
-          <label class="field-label" for="solve-scramble">Initial scramble</label>
-          <input id="solve-scramble" aria-label="Initial scramble" bind:value={initialScramble} placeholder="R U R' U'…" />
+          <label class="field-label" for="solve-scramble">Initial scramble (optional)</label>
+          <input id="solve-scramble" aria-label="Initial scramble" bind:value={initialScramble} placeholder="Leave blank to infer the starting state" />
           <div class="trim-actions"><p class="hint" role={videoReconstructionCancelled ? "status" : undefined}>
-              {videoReconstructionCancelled ? "Reconstruction cancelled. The selected range is ready to retry." : "Include a clear cube before the first move."}
+              {videoReconstructionCancelled ? "Reconstruction cancelled. The selected range is ready to retry." : initialScramble.trim() ? "Include a clear cube before the first move." : "Include a clear, still view before the first turn and after the solve."}
             </p>
-            <button class="primary" disabled={status !== "ready" || videoPreviewLoading || cropLoading || !!cropPreview || searchEnabled && !initialScramble.trim()} onclick={beginReconstruction}>Reconstruct selected range</button></div>
+            <button class="primary" disabled={status !== "ready" || videoPreviewLoading || cropLoading || !!cropPreview} onclick={beginReconstruction}>Reconstruct selected range</button></div>
         </section>{/if}
         <div class="viewer-statusbar">
           <span class="fps" aria-label="Frames per second">{(sourceKind === 'camera' && timerCapturePhase === 'idle' ? captureFps : fps)?.toFixed(1) || '0.0'} FPS</span>

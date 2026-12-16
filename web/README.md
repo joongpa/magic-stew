@@ -36,7 +36,19 @@ Trim handles scrub through these cached frames. Typed trim times can preview
 the original frame, and reconstruction uses the original video.
 
 Uploaded-video reconstruction shows a progress bar, percentage, and elapsed
-time beneath the footage. The bar tracks the furthest frame where a search
+time beneath the footage.
+
+**Video without a scramble (experimental).** Leave **Initial scramble** blank.
+Include a stationary view of the scrambled cube before the first turn and a
+clear solved cube at the end. Keep the cube visible through the solve. The
+first half of the bar tracks fitting. The second half tracks a bounded search
+from the solved end back to the opening. Review the moves against the video,
+especially during occlusions and fast turns. Several paths can fit the same
+visible stickers. **Inferred starting state** gives an equivalent setup for
+replay. The original scramble may differ. If either boundary is missing, adjust
+the trim or enter the scramble. Camera and timer behavior is unchanged.
+
+**Video with a scramble.** The bar tracks the furthest frame where a search
 candidate has usable sticker evidence and at most one wrong color. The forward
 search starts as fitted frames arrive. The backward search starts after the
 video pass if reconstruction still needs it. If progress stays at the same

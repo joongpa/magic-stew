@@ -9,6 +9,8 @@ export function searchSummary(result: MoveSearchResult | undefined) {
   return {
     status: result.status,
     pipelineVersion: result.pipelineVersion,
+    ...(result.inferred_scramble && {inferred_scramble: result.inferred_scramble}),
+    ...(result.inference_failure && {inference_failure: result.inference_failure}),
     solved_frame_index: result.solved_frame_index,
     color_progress: result.color_progress,
     steps: result.steps.map(step => ({

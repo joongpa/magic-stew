@@ -764,6 +764,9 @@ button {
 .reconstruction-status { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; padding: 12px 18px; color: #c6f69b; font-size: 13px; }
 
 .reconstruction-status:empty { display: none; }
+.inferred-setup { min-width: 0; overflow-wrap: anywhere; }
+.inferred-setup summary { cursor: pointer; }
+.inferred-setup code { user-select: all; }
 
 .reconstruction-status.failed { border-bottom: 1px solid #6b3b33; background: #30201c; color: #ffb5a9; }
 

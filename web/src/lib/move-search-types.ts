@@ -14,7 +14,9 @@ export interface MoveSearchResult {
   frames_received:number;frames_prepared:number;frames_searchable:number;blocked:number;pending:number;
   furthest_admitted_frames?:number;
   color_progress?:{frame_index:number;wrong_colors:number}|null;
-  search_direction?:"forward"|"bidirectional";
+  search_direction?:"forward"|"bidirectional"|"reverse";
+  inferred_scramble?:string;
+  inference_failure?:"no_solved_end"|"no_supported_opening";
   bidirectional_fallback?:string;
   solved_anchor_frame?:number;join_frame_index?:number|null;
   flagged_frames?:{frame:number;reason:string}[];
